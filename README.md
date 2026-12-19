@@ -3,7 +3,7 @@ PhotosTrimAutoSaver
 
 Trim videos in Windows Photos without touching the Save As dialog.
 
-**One click. "Lagre som kopi" → done.** The trimmed file lands next to the
+**One click. "Save as copy" → done.** The trimmed file lands next to the
 original video with Photos' own suggested name (`<video> - Trim.mp4`), the
 Photos window pops to the front by itself, a green overlay shows the live
 estimated trim size while you drag the sliders, and when rendering finishes the
