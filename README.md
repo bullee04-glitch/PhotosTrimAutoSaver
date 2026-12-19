@@ -2,9 +2,6 @@
 
 Trim videos in Windows Photos without ever touching the Save As dialog.
 
-**Made for Windows 10 and 11 (x64).** It drives the Microsoft Photos app and
-uses Win32 / UI Automation / Task Scheduler APIs that exist since Windows 10.
-
 **Why it exists:** Photos' trim workflow makes you do the boring parts by hand -
 the Save As dialog starts in the wrong folder, the trim window hides behind
 other windows, nothing tells you how big the trimmed clip will be, and when
