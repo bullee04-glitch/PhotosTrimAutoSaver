@@ -24,6 +24,8 @@
 #include <windows.h>
 #include <psapi.h>
 #include <shellapi.h>
+#include <shobjidl.h>
+#include <shlguid.h>
 #include <commctrl.h>
 #include <appmodel.h>
 #include <UIAutomation.h>
@@ -90,6 +92,11 @@ static ULONGLONG g_lastPeriodicTick = 0;
 static ULONGLONG g_lastOverlayTick = 0;
 static ULONGLONG g_lastTrimWindowTick = 0;
 static ULONGLONG g_lastWsTrimTick = 0;
+
+// Conservative bias: the final file is produced by Photos' encoder, so the
+// estimate is deliberately kept slightly low (better under than over). It can
+// only go lower, never higher, after comparing with real saved files.
+static double g_estimateFactor = 0.97;
 
 static std::map<std::wstring, std::vector<std::wstring>> g_index;
 static std::map<DWORD, std::wstring> g_procNameCache;
@@ -424,11 +431,50 @@ static bool BringToFront(HWND hwnd)
     return ok;
 }
 
+// Put a file on the clipboard using the shell's own data object for it: the
+// same rich format set Explorer produces (CF_HDROP, FileNameW,
+// FileGroupDescriptorW, FileContents, Shell IDList Array, ...), so apps that
+// accept an Explorer copy accept this one too. Falls back to the manual
+// CF_HDROP variant below.
+static bool SetFileClipboardShell(const std::wstring& fullPath)
+{
+    HRESULT hrInit = OleInitialize(NULL);
+    bool needUninit = SUCCEEDED(hrInit);
+    bool ok = false;
+    IShellItem* item = NULL;
+    HRESULT hr = SHCreateItemFromParsingName(fullPath.c_str(), NULL, IID_IShellItem, (void**)&item);
+    if (SUCCEEDED(hr) && item)
+    {
+        IDataObject* dataObj = NULL;
+        hr = item->BindToHandler(NULL, BHID_DataObject, IID_IDataObject, (void**)&dataObj);
+        if (SUCCEEDED(hr) && dataObj)
+        {
+            hr = OleSetClipboard(dataObj);
+            if (SUCCEEDED(hr))
+            {
+                hr = OleFlushClipboard();
+                ok = SUCCEEDED(hr);
+            }
+            dataObj->Release();
+        }
+        item->Release();
+    }
+    if (!ok)
+    {
+        wchar_t buf[128];
+        swprintf_s(buf, L"Shell clipboard copy failed (hr=0x%08X), using CF_HDROP fallback", (unsigned)hr);
+        LogLine(buf);
+    }
+    if (needUninit) OleUninitialize();
+    return ok;
+}
+
 // Put a file on the clipboard exactly like Ctrl+C in Explorer does
 // (CF_HDROP + Preferred DropEffect=Copy), using raw Win32.
 static bool SetFileClipboard(const std::wstring& fullPath)
 {
     if (fullPath.empty()) return false;
+    if (SetFileClipboardShell(fullPath)) return true;
 
     const int headerSize = 20;
     int total = headerSize + (int)((fullPath.size() + 2) * sizeof(wchar_t));
@@ -867,14 +913,14 @@ static double EstimateBytes(const SourceInfo& info, double startSec, double endS
     double trimSec = endSec - startSec;
     if (trimSec <= 0) return 0;
     double exact = BytesInRange(info, startSec, endSec);
-    if (exact >= 0) return exact;
+    if (exact >= 0) return exact * g_estimateFactor;
     // Fallback when no packet profile is available yet: average bitrate.
     double bps = 0;
     if (info.VideoBitrate > 0)
         bps = info.VideoBitrate + (info.AudioBitrate > 0 ? std::min(info.AudioBitrate, 96500.0) : 0);
     else if (info.Duration > 0 && info.Size > 0)
         bps = (double)info.Size * 8.0 / info.Duration;
-    return bps * trimSec / 8.0;
+    return bps * trimSec / 8.0 * g_estimateFactor;
 }
 
 // ---------- UI Automation (trim sliders) ----------
@@ -887,8 +933,10 @@ static bool EnsureUIA()
     if (g_uia) return true;
     if (!g_comInit)
     {
-        HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-        if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) g_comInit = true;
+        // OleInitialize (unlike CoInitializeEx) also sets up OLE, which the
+        // clipboard copy needs; it requires a single-threaded apartment.
+        HRESULT hr = OleInitialize(NULL);
+        if (SUCCEEDED(hr)) g_comInit = true;
     }
     HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation), (void**)&g_uia);
     return SUCCEEDED(hr) && g_uia != NULL;
@@ -1086,6 +1134,7 @@ static bool TryGetFraction(IUIAutomationElement* el, double durationSec, double&
 // ---------- Overlay ----------
 
 static std::wstring g_overlayText;
+static double g_lastEstimateBytes = 0;
 
 static void HideOverlayWindow()
 {
@@ -1294,10 +1343,10 @@ static void UpdateOverlay(const std::vector<std::pair<HWND, std::wstring>>& trim
     if (!g_overlayState.Logged)
     {
         g_overlayState.Logged = true;
-        wchar_t buf[320];
-        swprintf_s(buf, L"Overlay sliders for %s: left=[%s] right=[%s] duration=%.2fs videoBitrate=%.0f audioBitrate=%.0f profile=%s(%d buckets)",
+        wchar_t buf[360];
+        swprintf_s(buf, L"Overlay sliders for %s: left=[%s] right=[%s] duration=%.2fs videoBitrate=%.0f audioBitrate=%.0f profile=%s(%d buckets) factor=%.3f",
             fileName.c_str(), leftRaw.c_str(), rightRaw.c_str(), info.Duration, info.VideoBitrate, info.AudioBitrate,
-            info.HasProfile() ? L"packet" : L"average", (int)info.VideoBps.size());
+            info.HasProfile() ? L"packet" : L"average", (int)info.VideoBps.size(), g_estimateFactor);
         LogLine(buf);
     }
 
@@ -1307,6 +1356,7 @@ static void UpdateOverlay(const std::vector<std::pair<HWND, std::wstring>>& trim
 
     double trimSec = (rf - lf) * info.Duration;
     double estBytes = EstimateBytes(info, lf * info.Duration, rf * info.Duration);
+    g_lastEstimateBytes = estBytes;
     long pct = lround((rf - lf) * 100.0);
     wchar_t pctBuf[16];
     swprintf_s(pctBuf, L"%ld", pct);
@@ -1345,7 +1395,8 @@ struct PendingCopy
     ULONGLONG start;
     ULONGLONG lastCheck;
     bool seenUpdate;
-    PendingCopy() : lastSize(-1), lastChange(0), start(0), lastCheck(0), seenUpdate(false) {}
+    double predictedBytes;
+    PendingCopy() : lastSize(-1), lastChange(0), start(0), lastCheck(0), seenUpdate(false), predictedBytes(0) {}
 };
 
 static std::vector<PendingCopy> g_pending;
@@ -1410,6 +1461,20 @@ static void ProcessPendingCopies()
                     if (SetFileClipboard(pc.path))
                     {
                         LogLine(L"Copied to clipboard (ready to paste): " + pc.path);
+                        // Learn from the real file: the estimate may only ever
+                        // go lower, so the live value never shows over again.
+                        if (pc.predictedBytes > 0 && size > 0)
+                        {
+                            double ratio = (double)size / pc.predictedBytes;
+                            if (ratio > 0.2 && ratio < 2.0 && ratio < g_estimateFactor)
+                            {
+                                g_estimateFactor = std::max(0.90, ratio * 0.995);
+                                wchar_t buf[160];
+                                swprintf_s(buf, L"Estimate calibration: actual %.2f MB vs predicted %.2f MB -> factor %.3f",
+                                    (double)size / 1048576.0, pc.predictedBytes / 1048576.0, g_estimateFactor);
+                                LogLine(buf);
+                            }
+                        }
                     }
                     else
                     {
@@ -1612,6 +1677,7 @@ static void WorkerTick()
         pc.start = now;
         pc.lastCheck = 0;
         pc.seenUpdate = false;
+        pc.predictedBytes = (g_overlayState.SourceName == title) ? g_lastEstimateBytes : 0;
         g_pending.push_back(pc);
     }
 
@@ -2151,7 +2217,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     ReleaseElement(g_overlayState.Left);
     ReleaseElement(g_overlayState.Right);
     if (g_uia) { g_uia->Release(); g_uia = NULL; }
-    if (g_comInit) CoUninitialize();
+    if (g_comInit) OleUninitialize();
     // Note: g_cacheCs is intentionally not deleted - a background probe thread
     // may still be finishing at exit, and the process is going away anyway.
     if (mutex) CloseHandle(mutex);
