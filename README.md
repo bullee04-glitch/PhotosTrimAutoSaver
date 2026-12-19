@@ -29,7 +29,7 @@ If a file with that name already exists, the normal overwrite confirmation is le
 - **Pause:** create an empty file named `paused` in `%LOCALAPPDATA%\PhotosTrimAutoSaver\` - remove it to resume.
 - **Stop:** `schtasks /end /tn PhotosTrimAutoSaver`, or kill it in Task Manager.
 - **Log:** `%LOCALAPPDATA%\PhotosTrimAutoSaver\log.txt`
-- **Uninstall:** `schtasks /delete /tn PhotosTrimAutoSaver /f` and delete the program folder.
+- **Uninstall:** `schtasks /delete /tn PhotosTrimAutoSaver /f` and delete `%LOCALAPPDATA%\PhotosTrimAutoSaver`.
 
 ## How it works
 
@@ -49,17 +49,12 @@ If a file with that name already exists, the normal overwrite confirmation is le
 
 ## Install
 
-1. Download the latest release zip (`PhotosTrimAutoSaver.zip`) and extract it anywhere (e.g. `C:\Tools\PhotosTrimAutoSaver`).
-2. Run `install.bat` - it registers the logon task and starts the helper.
+Download `PhotosTrimAutoSaver.exe` from the latest release and run it. That's it:
 
-Or register the task manually:
-
-```bat
-schtasks /create /tn PhotosTrimAutoSaver /tr "\"C:\Tools\PhotosTrimAutoSaver\PhotosTrimAutoSaver.exe\"" /sc onlogon /rl limited
-schtasks /run /tn PhotosTrimAutoSaver
-```
-
-That's it - from then on it starts with Windows and runs hidden.
+- It installs itself to `%LOCALAPPDATA%\PhotosTrimAutoSaver\` and registers a logon task,
+  so it is already running after every reboot (install and forget).
+- A small **Done.** window confirms it, then closes itself after a few seconds.
+- At logon it runs silently (`--silent`), so no window appears on every login.
 
 ### Build from source
 

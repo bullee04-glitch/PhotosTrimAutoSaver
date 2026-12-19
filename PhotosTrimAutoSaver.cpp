@@ -27,6 +27,8 @@
 #include <UIAutomation.h>
 #include <UIAutomationClient.h>
 #include <UIAutomationCore.h>
+#include <taskschd.h>
+#include <comdef.h>
 #include <objbase.h>
 #include <algorithm>
 #include <cmath>
@@ -43,6 +45,8 @@
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "taskschd.lib")
+#pragma comment(lib, "comsuppw.lib")
 #pragma comment(lib, "UIAutomationCore.lib")
 
 static void EnableDpiAwareness()
@@ -75,6 +79,8 @@ static std::wstring g_pausePath;
 static bool g_paused = false;
 
 static const UINT_PTR TIMER_TICK = 1;
+static const UINT_PTR TIMER_DONE = 2;
+static const UINT_PTR TIMER_DONE_FRONT = 3;
 
 static ULONGLONG g_lastScanTick = 0;
 static ULONGLONG g_lastPeriodicTick = 0;
@@ -1519,19 +1525,257 @@ static LRESULT CALLBACK OverlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
 }
 
+// ---------- "Done." popup (shown when started manually, not with --silent) ----------
+
+static HWND g_done = NULL;
+static HFONT g_doneFont = NULL;
+static bool g_doneStandalone = false;
+static int g_doneFrontTries = 0;
+
+static LRESULT CALLBACK DoneWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_CREATE:
+        SetTimer(h, TIMER_DONE, 5000, NULL);
+        SetTimer(h, TIMER_DONE_FRONT, 250, NULL);
+        return 0;
+    case WM_TIMER:
+        if (wp == TIMER_DONE)
+        {
+            KillTimer(h, TIMER_DONE);
+            DestroyWindow(h);
+        }
+        else if (wp == TIMER_DONE_FRONT)
+        {
+            // Retry bringing it to the front for ~2 s: the first attempt can
+            // lose the foreground race right after process start.
+            if (GetForegroundWindow() == h || ++g_doneFrontTries > 8)
+                KillTimer(h, TIMER_DONE_FRONT);
+            else
+                BringToFront(h);
+        }
+        return 0;
+    case WM_PAINT:
+        {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            RECT rc;
+            GetClientRect(h, &rc);
+            SetBkMode(dc, TRANSPARENT);
+            HFONT old = NULL;
+            if (g_doneFont) old = (HFONT)SelectObject(dc, g_doneFont);
+            DrawTextW(dc, L"Done.", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (old) SelectObject(dc, old);
+            EndPaint(h, &ps);
+        }
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
+    case WM_DESTROY:
+        g_done = NULL;
+        if (g_doneStandalone) PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void RegisterDoneClass(HINSTANCE hInst)
+{
+    static bool registered = false;
+    if (registered) return;
+    registered = true;
+    WNDCLASSEXW dc;
+    ZeroMemory(&dc, sizeof(dc));
+    dc.cbSize = sizeof(dc);
+    dc.lpfnWndProc = DoneWndProc;
+    dc.hInstance = hInst;
+    dc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    dc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    dc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    dc.lpszClassName = L"PhotosTrimAutoSaverDone";
+    RegisterClassExW(&dc);
+}
+
+// Small topmost window titled like the program showing only "Done.".
+// standalone=true runs it as the only window (second instance), otherwise it
+// lives alongside the helper until it auto-closes.
+static HWND CreateDonePopup(HINSTANCE hInst, bool standalone)
+{
+    g_doneStandalone = standalone;
+    int dpi = GetSystemDpi();
+    int w = ScaleDpi(220, dpi);
+    int hgt = ScaleDpi(90, dpi);
+    int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    int y = (GetSystemMetrics(SM_CYSCREEN) - hgt) / 2;
+    g_done = CreateWindowExW(WS_EX_TOPMOST, L"PhotosTrimAutoSaverDone", L"PhotosTrimAutoSaver",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, x, y, w, hgt, NULL, NULL, hInst, NULL);
+    if (!g_done) return NULL;
+    if (!g_doneFont)
+        g_doneFont = CreateFontW(-ScaleDpi(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    ShowWindow(g_done, SW_SHOW);
+    BringToFront(g_done);
+    return g_done;
+}
+
+static bool HasSilentArg()
+{
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool silent = false;
+    for (int i = 1; i < argc; i++)
+        if (_wcsicmp(argv[i], L"--silent") == 0) silent = true;
+    if (argv) LocalFree(argv);
+    return silent;
+}
+
+// Manual launch: make it "install and forget". Copies itself to a stable
+// per-user location and (re)registers the logon task, so the helper is already
+// running after every reboot without the user doing anything.
+static std::wstring CurrentUserAccount()
+{
+    wchar_t domain[256] = L"";
+    wchar_t user[256] = L"";
+    GetEnvironmentVariableW(L"USERDOMAIN", domain, 256);
+    GetEnvironmentVariableW(L"USERNAME", user, 256);
+    if (!domain[0] || !user[0]) return L"";
+    return std::wstring(domain) + L"\\" + user;
+}
+
+static bool RegisterLogonTask(const std::wstring& exePath)
+{
+    bool ok = false;
+    HRESULT hrInit = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    bool needUninit = SUCCEEDED(hrInit);
+
+    ITaskService* service = NULL;
+    HRESULT hr = CoCreateInstance(__uuidof(TaskScheduler), NULL, CLSCTX_INPROC_SERVER,
+        __uuidof(ITaskService), (void**)&service);
+    if (SUCCEEDED(hr) && service)
+    {
+        VARIANT empty;
+        VariantInit(&empty);
+        hr = service->Connect(empty, empty, empty, empty);
+        if (SUCCEEDED(hr))
+        {
+            ITaskFolder* root = NULL;
+            hr = service->GetFolder(_bstr_t(L"\\"), &root);
+            if (SUCCEEDED(hr) && root)
+            {
+                root->DeleteTask(_bstr_t(L"PhotosTrimAutoSaver"), 0);
+
+                ITaskDefinition* task = NULL;
+                hr = service->NewTask(0, &task);
+                if (SUCCEEDED(hr) && task)
+                {
+                    IRegistrationInfo* regInfo = NULL;
+                    if (SUCCEEDED(task->get_RegistrationInfo(&regInfo)) && regInfo)
+                    {
+                        regInfo->put_Author(_bstr_t(L"PhotosTrimAutoSaver"));
+                        regInfo->put_Description(_bstr_t(L"Starts the Photos trim helper at logon (silent)."));
+                        regInfo->Release();
+                    }
+                    IPrincipal* principal = NULL;
+                    if (SUCCEEDED(task->get_Principal(&principal)) && principal)
+                    {
+                        principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN);
+                        principal->put_RunLevel(TASK_RUNLEVEL_LUA);
+                        principal->Release();
+                    }
+                    ITaskSettings* settings = NULL;
+                    if (SUCCEEDED(task->get_Settings(&settings)) && settings)
+                    {
+                        settings->put_MultipleInstances(TASK_INSTANCES_IGNORE_NEW);
+                        settings->put_ExecutionTimeLimit(_bstr_t(L"PT0S"));
+                        settings->put_StartWhenAvailable(VARIANT_TRUE);
+                        settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE);
+                        settings->put_StopIfGoingOnBatteries(VARIANT_FALSE);
+                        settings->put_RestartCount(3);
+                        settings->put_RestartInterval(_bstr_t(L"PT1M"));
+                        settings->Release();
+                    }
+                    ITriggerCollection* triggers = NULL;
+                    if (SUCCEEDED(task->get_Triggers(&triggers)) && triggers)
+                    {
+                        ITrigger* trigger = NULL;
+                        if (SUCCEEDED(triggers->Create(TASK_TRIGGER_LOGON, &trigger)) && trigger)
+                        {
+                            ILogonTrigger* logon = NULL;
+                            if (SUCCEEDED(trigger->QueryInterface(__uuidof(ILogonTrigger), (void**)&logon)) && logon)
+                            {
+                                std::wstring acct = CurrentUserAccount();
+                                if (!acct.empty()) logon->put_UserId(_bstr_t(acct.c_str()));
+                                logon->Release();
+                            }
+                            trigger->Release();
+                        }
+                        triggers->Release();
+                    }
+                    IActionCollection* actions = NULL;
+                    if (SUCCEEDED(task->get_Actions(&actions)) && actions)
+                    {
+                        IAction* action = NULL;
+                        if (SUCCEEDED(actions->Create(TASK_ACTION_EXEC, &action)) && action)
+                        {
+                            IExecAction* exec = NULL;
+                            if (SUCCEEDED(action->QueryInterface(__uuidof(IExecAction), (void**)&exec)) && exec)
+                            {
+                                exec->put_Path(_bstr_t(exePath.c_str()));
+                                exec->put_Arguments(_bstr_t(L"--silent"));
+                                exec->Release();
+                            }
+                            action->Release();
+                        }
+                        actions->Release();
+                    }
+                    IRegisteredTask* registered = NULL;
+                    VARIANT empty2;
+                    VariantInit(&empty2);
+                    hr = root->RegisterTaskDefinition(_bstr_t(L"PhotosTrimAutoSaver"), task,
+                        TASK_CREATE_OR_UPDATE, empty2, empty2, TASK_LOGON_INTERACTIVE_TOKEN, empty2, &registered);
+                    ok = SUCCEEDED(hr);
+                    if (registered) registered->Release();
+                    task->Release();
+                }
+                root->Release();
+            }
+        }
+        service->Release();
+    }
+    if (needUninit) CoUninitialize();
+    return ok;
+}
+
+static void SelfInstall()
+{
+    wchar_t selfPath[1024] = L"";
+    if (!GetModuleFileNameW(NULL, selfPath, 1024)) return;
+    wchar_t localBuf[1024] = L"";
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", localBuf, 1024)) return;
+
+    std::wstring dir = std::wstring(localBuf) + L"\\PhotosTrimAutoSaver";
+    std::wstring installed = dir + L"\\PhotosTrimAutoSaver.exe";
+    CreateDirectoryW(dir.c_str(), NULL);
+    if (_wcsicmp(selfPath, installed.c_str()) != 0)
+    {
+        // Copy can fail if the installed copy is already running (image locked);
+        // keep pointing the task at the installed copy in that case.
+        if (!CopyFileW(selfPath, installed.c_str(), FALSE) && !FileExistsW(installed))
+            installed = selfPath;
+    }
+
+    bool ok = RegisterLogonTask(installed);
+    LogLine(std::wstring(L"Self-install: logon task -> ") + installed + (ok ? L" (ok)" : L" (FAILED)"));
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
 {
     EnableDpiAwareness();
+    bool silent = HasSilentArg();
 
-    InitializeCriticalSection(&g_cacheCs);
-
-    HANDLE mutex = CreateMutexW(NULL, TRUE, L"PhotosTrimAutoSaver_SingleInstance_v1");
-    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
-    {
-        CloseHandle(mutex);
-        return 0;
-    }
-
+    // Paths first: both the helper and a manual launch may write to the log.
     wchar_t localBuf[1024];
     localBuf[0] = L'\0';
     GetEnvironmentVariableW(L"LOCALAPPDATA", localBuf, 1024);
@@ -1539,6 +1783,35 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     CreateDirectoryW(logDir.c_str(), NULL);
     g_logPath = logDir + L"\\log.txt";
     g_pausePath = logDir + L"\\paused";
+
+    InitializeCriticalSection(&g_cacheCs);
+
+    HANDLE mutex = CreateMutexW(NULL, TRUE, L"PhotosTrimAutoSaver_SingleInstance_v1");
+    bool alreadyRunning = mutex && GetLastError() == ERROR_ALREADY_EXISTS;
+
+    if (!silent)
+    {
+        // Manual launch (e.g. freshly downloaded): install for this user,
+        // register the logon task, then show "Done." in front of everything.
+        SelfInstall();
+        RegisterDoneClass(hInst);
+    }
+
+    if (alreadyRunning)
+    {
+        CloseHandle(mutex);
+        if (!silent && CreateDonePopup(hInst, true))
+        {
+            MSG msg;
+            while (GetMessageW(&msg, NULL, 0, 0))
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        return 0;
+    }
+
     LogLine(L"Started");
 
     InitRootsAndExts();
@@ -1584,6 +1857,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
 
     g_lastPeriodicTick = GetTickCount64();
     SetTimer(g_main, TIMER_TICK, 50, NULL);
+    if (!silent) CreateDonePopup(hInst, false);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0))
