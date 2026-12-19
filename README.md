@@ -1,6 +1,10 @@
 # PhotosTrimAutoSaver
 
-Trim videos in Windows Photos without ever touching the Save As dialog.
+Trim videos in Windows Photos fast and easy.
+1. run the exe
+2. use "movies and tv" to trim videos (windows program)
+3. trimmed videos automatically save to the source video folder
+4. Ctrl + V anywhere. no manually selecting it
 
 **Why it exists:** Photos' trim workflow makes you do the boring parts by hand -
 the Save As dialog starts in the wrong folder, the trim window hides behind
