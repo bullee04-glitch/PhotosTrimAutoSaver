@@ -61,6 +61,9 @@ Download `PhotosTrimAutoSaver.exe` from the latest release and run it. That's it
 - It installs itself to `%LOCALAPPDATA%\PhotosTrimAutoSaver\` and registers a logon task,
   so it is already running after every reboot (install and forget).
 - A small **Done.** window confirms it, then closes itself after a few seconds.
+- If Microsoft Photos is missing, it installs it automatically with winget while a
+  progress bar runs, then opens the Default apps page so you can make Photos the
+  default app for videos (Windows does not allow apps to change that themselves).
 - At logon it runs silently (`--silent`), so no window appears on every login.
 
 ### Windows security warning

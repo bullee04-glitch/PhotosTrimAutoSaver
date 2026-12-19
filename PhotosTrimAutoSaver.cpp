@@ -24,6 +24,8 @@
 #include <windows.h>
 #include <psapi.h>
 #include <shellapi.h>
+#include <commctrl.h>
+#include <appmodel.h>
 #include <UIAutomation.h>
 #include <UIAutomationClient.h>
 #include <UIAutomationCore.h>
@@ -45,6 +47,7 @@
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "taskschd.lib")
 #pragma comment(lib, "comsuppw.lib")
 #pragma comment(lib, "UIAutomationCore.lib")
@@ -1526,19 +1529,153 @@ static LRESULT CALLBACK OverlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 // ---------- "Done." popup (shown when started manually, not with --silent) ----------
+// Before declaring "Done.", it checks that Microsoft Photos (the trimming app)
+// is installed; if not, it installs it with winget while a progress bar runs,
+// then points the user at the Default apps page (Windows does not allow apps to
+// change the default video handler programmatically).
 
 static HWND g_done = NULL;
+static HWND g_doneText = NULL;
+static HWND g_doneProgress = NULL;
 static HFONT g_doneFont = NULL;
 static bool g_doneStandalone = false;
 static int g_doneFrontTries = 0;
+
+static const UINT WM_SETUP_PHASE = WM_APP + 0x201;
+static const UINT WM_SETUP_DONE = WM_APP + 0x202;
+
+static bool IsPhotosInstalled()
+{
+    const wchar_t* family = L"Microsoft.Windows.Photos_8wekyb3d8bbwe";
+    UINT32 count = 0, bufferLength = 0;
+    LONG rc = FindPackagesByPackageFamily(family, PACKAGE_FILTER_HEAD, &count, NULL, &bufferLength, NULL, NULL);
+    if (rc == ERROR_SUCCESS) return count > 0;
+    if (rc != ERROR_INSUFFICIENT_BUFFER || count == 0 || bufferLength == 0) return false;
+    std::vector<PWSTR> names(count);
+    std::vector<wchar_t> buffer(bufferLength);
+    UINT32 count2 = count, len2 = bufferLength;
+    rc = FindPackagesByPackageFamily(family, PACKAGE_FILTER_HEAD, &count2, names.data(), &len2, buffer.data(), NULL);
+    return rc == ERROR_SUCCESS && count2 > 0;
+}
+
+static bool RunWingetPhotos()
+{
+    std::wstring cmd = L"winget.exe install --id XP8LJCZP4RXVM2 --source msstore "
+        L"--accept-source-agreements --accept-package-agreements --disable-interactivity";
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+        return false;
+    DWORD wait = WaitForSingleObject(pi.hProcess, 5 * 60 * 1000);
+    if (wait != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0;
+}
+
+struct SetupArgs { HWND hwnd; };
+
+static DWORD WINAPI SetupThreadProc(LPVOID param)
+{
+    SetupArgs* a = (SetupArgs*)param;
+    bool installed = IsPhotosInstalled();
+    bool justInstalled = false;
+#ifdef PTAS_TEST_FORCE_SETUP
+    installed = false;
+#endif
+    if (!installed)
+    {
+        PostMessageW(a->hwnd, WM_SETUP_PHASE, 1, 0);
+#ifdef PTAS_TEST_FORCE_SETUP
+        Sleep(3000);
+        installed = true;
+#else
+        RunWingetPhotos();
+        installed = IsPhotosInstalled();
+#endif
+        justInstalled = installed;
+        PostMessageW(a->hwnd, WM_SETUP_PHASE, 2, 0);
+    }
+    PostMessageW(a->hwnd, WM_SETUP_DONE, installed ? (justInstalled ? 2 : 1) : 0, 0);
+    delete a;
+    return 0;
+}
+
+static void DoneSetText(const std::wstring& text)
+{
+    if (g_doneText) SetWindowTextW(g_doneText, text.c_str());
+}
 
 static LRESULT CALLBACK DoneWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
     {
     case WM_CREATE:
-        SetTimer(h, TIMER_DONE, 5000, NULL);
-        SetTimer(h, TIMER_DONE_FRONT, 250, NULL);
+        {
+            int dpi = GetSystemDpi();
+            g_doneText = CreateWindowExW(0, L"STATIC", L"Checking Microsoft Photos...",
+                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                ScaleDpi(14, dpi), ScaleDpi(12, dpi), ScaleDpi(272, dpi), ScaleDpi(20, dpi),
+                h, (HMENU)100, NULL, NULL);
+            g_doneProgress = CreateWindowExW(0, PROGRESS_CLASSW, NULL,
+                WS_CHILD, ScaleDpi(14, dpi), ScaleDpi(40, dpi), ScaleDpi(272, dpi), ScaleDpi(16, dpi),
+                h, (HMENU)101, NULL, NULL);
+            if (g_doneFont)
+            {
+                if (g_doneText) SendMessageW(g_doneText, WM_SETFONT, (WPARAM)g_doneFont, TRUE);
+                if (g_doneProgress) SendMessageW(g_doneProgress, WM_SETFONT, (WPARAM)g_doneFont, TRUE);
+            }
+            SetTimer(h, TIMER_DONE_FRONT, 250, NULL);
+            SetupArgs* args = new SetupArgs();
+            args->hwnd = h;
+            HANDLE th = CreateThread(NULL, 0, SetupThreadProc, args, 0, NULL);
+            if (th) CloseHandle(th);
+            else delete args;
+        }
+        return 0;
+    case WM_SETUP_PHASE:
+        if (wp == 1)
+        {
+            LogLine(L"Photos not found: installing Microsoft Photos with winget");
+            DoneSetText(L"Installing Microsoft Photos...");
+            ShowWindow(g_doneProgress, SW_SHOW);
+            SendMessageW(g_doneProgress, PBM_SETMARQUEE, TRUE, 30);
+        }
+        else if (wp == 2)
+        {
+            DoneSetText(L"Finishing up...");
+        }
+        return 0;
+    case WM_SETUP_DONE:
+        {
+            SendMessageW(g_doneProgress, PBM_SETMARQUEE, FALSE, 0);
+            ShowWindow(g_doneProgress, SW_HIDE);
+            if (wp == 0)
+            {
+                LogLine(L"Could not install Microsoft Photos automatically");
+                DoneSetText(L"Could not install Microsoft Photos. Get it from the Microsoft Store.");
+                SetTimer(h, TIMER_DONE, 12000, NULL);
+            }
+            else if (wp == 1)
+            {
+                DoneSetText(L"Done.");
+                SetTimer(h, TIMER_DONE, 5000, NULL);
+            }
+            else
+            {
+                LogLine(L"Microsoft Photos installed - opening Default apps");
+                DoneSetText(L"Done. Set Photos as the default app for videos.");
+                SetTimer(h, TIMER_DONE, 8000, NULL);
+                ShellExecuteW(NULL, L"open", L"ms-settings:defaultapps", NULL, NULL, SW_SHOWNORMAL);
+            }
+        }
         return 0;
     case WM_TIMER:
         if (wp == TIMER_DONE)
@@ -1556,25 +1693,13 @@ static LRESULT CALLBACK DoneWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 BringToFront(h);
         }
         return 0;
-    case WM_PAINT:
-        {
-            PAINTSTRUCT ps;
-            HDC dc = BeginPaint(h, &ps);
-            RECT rc;
-            GetClientRect(h, &rc);
-            SetBkMode(dc, TRANSPARENT);
-            HFONT old = NULL;
-            if (g_doneFont) old = (HFONT)SelectObject(dc, g_doneFont);
-            DrawTextW(dc, L"Done.", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            if (old) SelectObject(dc, old);
-            EndPaint(h, &ps);
-        }
-        return 0;
     case WM_CLOSE:
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
         g_done = NULL;
+        g_doneText = NULL;
+        g_doneProgress = NULL;
         if (g_doneStandalone) PostQuitMessage(0);
         return 0;
     }
@@ -1586,6 +1711,10 @@ static void RegisterDoneClass(HINSTANCE hInst)
     static bool registered = false;
     if (registered) return;
     registered = true;
+    INITCOMMONCONTROLSEX icc;
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_PROGRESS_CLASS;
+    InitCommonControlsEx(&icc);
     WNDCLASSEXW dc;
     ZeroMemory(&dc, sizeof(dc));
     dc.cbSize = sizeof(dc);
@@ -1598,23 +1727,24 @@ static void RegisterDoneClass(HINSTANCE hInst)
     RegisterClassExW(&dc);
 }
 
-// Small topmost window titled like the program showing only "Done.".
+// Small topmost window titled like the program: checks/installs Microsoft
+// Photos, then shows "Done." and closes itself.
 // standalone=true runs it as the only window (second instance), otherwise it
 // lives alongside the helper until it auto-closes.
 static HWND CreateDonePopup(HINSTANCE hInst, bool standalone)
 {
     g_doneStandalone = standalone;
     int dpi = GetSystemDpi();
-    int w = ScaleDpi(220, dpi);
-    int hgt = ScaleDpi(90, dpi);
+    if (!g_doneFont)
+        g_doneFont = CreateFontW(-ScaleDpi(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    int w = ScaleDpi(300, dpi);
+    int hgt = ScaleDpi(115, dpi);
     int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
     int y = (GetSystemMetrics(SM_CYSCREEN) - hgt) / 2;
     g_done = CreateWindowExW(WS_EX_TOPMOST, L"PhotosTrimAutoSaverDone", L"PhotosTrimAutoSaver",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, x, y, w, hgt, NULL, NULL, hInst, NULL);
     if (!g_done) return NULL;
-    if (!g_doneFont)
-        g_doneFont = CreateFontW(-ScaleDpi(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     ShowWindow(g_done, SW_SHOW);
     BringToFront(g_done);
     return g_done;
@@ -1793,7 +1923,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     {
         // Manual launch (e.g. freshly downloaded): install for this user,
         // register the logon task, then show "Done." in front of everything.
+#ifndef PTAS_TEST_FORCE_SETUP
         SelfInstall();
+#endif
         RegisterDoneClass(hInst);
     }
 
