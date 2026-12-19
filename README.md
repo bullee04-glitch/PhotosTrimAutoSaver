@@ -1,4 +1,4 @@
-# PhotosTrimAutoSaver
+﻿# PhotosTrimAutoSaver
 
 Trim videos in Windows Photos without ever touching the Save As dialog.
 
@@ -7,7 +7,7 @@ Trim videos in Windows Photos without ever touching the Save As dialog.
 - **RAM:** ~3 MB private memory, ~1 MB working set when idle.
 - **Disk:** a single ~240 KB exe - static CRT, no dependencies, no .NET runtime.
 - **CPU:** ~0% when idle; overlay work is throttled so an open viewer window costs only ~30 ms CPU per 10 seconds.
-- **Log:** rotates at 2 MB (`log.txt` → `log.txt.old`).
+- **Log:** rotates at 2 MB (`log.txt` â†’ `log.txt.old`).
 - **Display:** DPI-aware (per-monitor), safe across multi-monitor setups.
 - **Platform:** Windows 10/11 with the Microsoft Photos app. Optional: `ffprobe` (on PATH or from the WinGet ffmpeg package) for the most accurate size estimate.
 
@@ -56,7 +56,7 @@ Download `PhotosTrimAutoSaver.exe` from the latest release and run it. That's it
 - A small **Done.** window confirms it, then closes itself after a few seconds.
 - At logon it runs silently (`--silent`), so no window appears on every login.
 
-### Build from source
+### Windows security warningnnThe exe is not code-signed yet, so Windows may show "The publisher could not be verified"nthe first time you run it (that is the Mark-of-the-Web warning, not a virus alert).nClick **Run**, or unblock it first:nn```powershellnUnblock-File .PhotosTrimAutoSaver.exen```nn(or right-click the file -> Properties -> Unblock). Once it is signed, this warning goes away.nn### Build from source
 
 Visual Studio 2022 Build Tools (MSVC x64) required:
 
@@ -64,3 +64,4 @@ Visual Studio 2022 Build Tools (MSVC x64) required:
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 cl /nologo /O1 /GL /Gy /Gw /MT /EHsc /std:c++17 /DUNICODE /D_UNICODE PhotosTrimAutoSaver.cpp /Fe:PhotosTrimAutoSaver.exe /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF
 ```
+
