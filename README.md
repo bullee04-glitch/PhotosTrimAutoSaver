@@ -48,7 +48,7 @@ If a file with that name already exists, the normal overwrite confirmation is le
 - Watches for Photos' Save As dialog (`#32770`, owned by Photos) and automates it.
 - Reads the trim sliders through UI Automation (`LeftTrimSlider` / `RightTrimSlider`).
 - Estimates the trimmed size from the source's real packet sizes: `ffprobe` builds a per-bucket bitrate profile in a background thread, so the estimate for any trim range is the exact source bytes of that range (VBR-safe, real audio bitrate) instead of an average-bitrate guess.
-- Keeps the estimate slightly under the real size (better under than over) and learns from saved files: the correction factor can only go lower, never higher.
+- Shows a size range instead of one number, calibrated from actually saved files (per source video when available), because Photos' re-encode can land a few percent above or below the source bytes.
 - Single-instance mutex; a logon task restarts it automatically if it crashes.
 
 ## What it does

@@ -93,10 +93,12 @@ static ULONGLONG g_lastOverlayTick = 0;
 static ULONGLONG g_lastTrimWindowTick = 0;
 static ULONGLONG g_lastWsTrimTick = 0;
 
-// Conservative bias: the final file is produced by Photos' encoder, so the
-// estimate is deliberately kept slightly low (better under than over). It can
-// only go lower, never higher, after comparing with real saved files.
-static double g_estimateFactor = 0.97;
+// The final file is produced by Photos' encoder, which can land a few percent
+// above or below the source bytes of the range. These bounds are learned from
+// actually saved files (per source when possible) and shown as a range.
+static double g_minRatio = 0.97;
+static double g_maxRatio = 1.03;
+static std::map<std::wstring, double> g_sourceRatio; // source video -> last observed ratio
 
 static std::map<std::wstring, std::vector<std::wstring>> g_index;
 static std::map<DWORD, std::wstring> g_procNameCache;
@@ -206,6 +208,17 @@ static std::wstring FormatSizeNB(double bytes)
     wchar_t buf[32];
     swprintf_s(buf, L"%lld B", (long long)bytes);
     return buf;
+}
+
+static std::wstring FormatSizeRangeNB(double lo, double hi)
+{
+    if (lo < 0) lo = 0;
+    if (hi < lo) hi = lo;
+    if (hi >= 1048576.0)
+        return FormatFixed(lo / 1048576.0, 1) + L"\u2013" + FormatFixed(hi / 1048576.0, 1) + L" MB";
+    if (hi >= 1024.0)
+        return FormatFixed(lo / 1024.0, 0) + L"\u2013" + FormatFixed(hi / 1024.0, 0) + L" KB";
+    return FormatSizeNB(lo) + L"\u2013" + FormatSizeNB(hi);
 }
 
 static std::wstring FormatDurationNB(double sec)
@@ -908,19 +921,20 @@ static double BytesInRange(const SourceInfo& info, double t0, double t1)
     return total;
 }
 
-static double EstimateBytes(const SourceInfo& info, double startSec, double endSec)
+// Unbiased source bytes for the range (exact packet integral when available).
+static double RawEstimateBytes(const SourceInfo& info, double startSec, double endSec)
 {
     double trimSec = endSec - startSec;
     if (trimSec <= 0) return 0;
     double exact = BytesInRange(info, startSec, endSec);
-    if (exact >= 0) return exact * g_estimateFactor;
+    if (exact >= 0) return exact;
     // Fallback when no packet profile is available yet: average bitrate.
     double bps = 0;
     if (info.VideoBitrate > 0)
         bps = info.VideoBitrate + (info.AudioBitrate > 0 ? std::min(info.AudioBitrate, 96500.0) : 0);
     else if (info.Duration > 0 && info.Size > 0)
         bps = (double)info.Size * 8.0 / info.Duration;
-    return bps * trimSec / 8.0 * g_estimateFactor;
+    return bps * trimSec / 8.0;
 }
 
 // ---------- UI Automation (trim sliders) ----------
@@ -1134,7 +1148,7 @@ static bool TryGetFraction(IUIAutomationElement* el, double durationSec, double&
 // ---------- Overlay ----------
 
 static std::wstring g_overlayText;
-static double g_lastEstimateBytes = 0;
+static double g_lastRawBytes = 0;
 
 static void HideOverlayWindow()
 {
@@ -1344,9 +1358,9 @@ static void UpdateOverlay(const std::vector<std::pair<HWND, std::wstring>>& trim
     {
         g_overlayState.Logged = true;
         wchar_t buf[360];
-        swprintf_s(buf, L"Overlay sliders for %s: left=[%s] right=[%s] duration=%.2fs videoBitrate=%.0f audioBitrate=%.0f profile=%s(%d buckets) factor=%.3f",
+        swprintf_s(buf, L"Overlay sliders for %s: left=[%s] right=[%s] duration=%.2fs videoBitrate=%.0f audioBitrate=%.0f profile=%s(%d buckets) ratios=%.3f..%.3f",
             fileName.c_str(), leftRaw.c_str(), rightRaw.c_str(), info.Duration, info.VideoBitrate, info.AudioBitrate,
-            info.HasProfile() ? L"packet" : L"average", (int)info.VideoBps.size(), g_estimateFactor);
+            info.HasProfile() ? L"packet" : L"average", (int)info.VideoBps.size(), g_minRatio, g_maxRatio);
         LogLine(buf);
     }
 
@@ -1355,12 +1369,28 @@ static void UpdateOverlay(const std::vector<std::pair<HWND, std::wstring>>& trim
     if (rf < lf) { double tmp = lf; lf = rf; rf = tmp; }
 
     double trimSec = (rf - lf) * info.Duration;
-    double estBytes = EstimateBytes(info, lf * info.Duration, rf * info.Duration);
-    g_lastEstimateBytes = estBytes;
+    double rawBytes = RawEstimateBytes(info, lf * info.Duration, rf * info.Duration);
+    g_lastRawBytes = rawBytes;
+
+    // Show a range: the exact source bytes scaled by what Photos' encoder has
+    // actually produced before (per source when known, else global bounds).
+    double lo, hi;
+    auto rit = g_sourceRatio.find(sourcePath);
+    if (rit != g_sourceRatio.end())
+    {
+        lo = rawBytes * rit->second * 0.99;
+        hi = rawBytes * rit->second * 1.01;
+    }
+    else
+    {
+        lo = rawBytes * g_minRatio;
+        hi = rawBytes * g_maxRatio;
+    }
     long pct = lround((rf - lf) * 100.0);
     wchar_t pctBuf[16];
     swprintf_s(pctBuf, L"%ld", pct);
-    std::wstring text = L"Trimmet: ca. " + FormatSizeNB(estBytes) + L" | " + FormatDurationNB(trimSec) + L" (" + pctBuf + L"%)";
+    std::wstring text = L"Trimmet: ca. " + FormatSizeRangeNB(lo, hi)
+        + L" | " + FormatDurationNB(trimSec) + L" (" + pctBuf + L"%)";
 
     RECT bounds;
     HRESULT hr = g_overlayState.Root->get_CurrentBoundingRectangle(&bounds);
@@ -1389,14 +1419,15 @@ static void UpdateOverlay(const std::vector<std::pair<HWND, std::wstring>>& trim
 struct PendingCopy
 {
     std::wstring path;
+    std::wstring sourcePath;
     FILETIME clickTime;
     long long lastSize;
     ULONGLONG lastChange;
     ULONGLONG start;
     ULONGLONG lastCheck;
     bool seenUpdate;
-    double predictedBytes;
-    PendingCopy() : lastSize(-1), lastChange(0), start(0), lastCheck(0), seenUpdate(false), predictedBytes(0) {}
+    double predictedRaw;
+    PendingCopy() : lastSize(-1), lastChange(0), start(0), lastCheck(0), seenUpdate(false), predictedRaw(0) {}
 };
 
 static std::vector<PendingCopy> g_pending;
@@ -1461,17 +1492,19 @@ static void ProcessPendingCopies()
                     if (SetFileClipboard(pc.path))
                     {
                         LogLine(L"Copied to clipboard (ready to paste): " + pc.path);
-                        // Learn from the real file: the estimate may only ever
-                        // go lower, so the live value never shows over again.
-                        if (pc.predictedBytes > 0 && size > 0)
+                        // Learn from the real file: tighten the shown range with
+                        // what Photos' encoder actually produced.
+                        if (pc.predictedRaw > 0 && size > 0)
                         {
-                            double ratio = (double)size / pc.predictedBytes;
-                            if (ratio > 0.2 && ratio < 2.0 && ratio < g_estimateFactor)
+                            double ratio = (double)size / pc.predictedRaw;
+                            if (ratio > 0.2 && ratio < 2.0)
                             {
-                                g_estimateFactor = std::max(0.90, ratio * 0.995);
-                                wchar_t buf[160];
-                                swprintf_s(buf, L"Estimate calibration: actual %.2f MB vs predicted %.2f MB -> factor %.3f",
-                                    (double)size / 1048576.0, pc.predictedBytes / 1048576.0, g_estimateFactor);
+                                if (ratio < g_minRatio) g_minRatio = std::max(0.90, ratio * 0.995);
+                                if (ratio > g_maxRatio) g_maxRatio = std::min(1.10, ratio * 1.005);
+                                if (!pc.sourcePath.empty()) g_sourceRatio[pc.sourcePath] = ratio;
+                                wchar_t buf[200];
+                                swprintf_s(buf, L"Estimate calibration: actual %.2f MB vs source %.2f MB -> ratio %.3f (bounds %.3f..%.3f)",
+                                    (double)size / 1048576.0, pc.predictedRaw / 1048576.0, ratio, g_minRatio, g_maxRatio);
                                 LogLine(buf);
                             }
                         }
@@ -1671,13 +1704,14 @@ static void WorkerTick()
 
         PendingCopy pc;
         pc.path = fullPath;
+        pc.sourcePath = source;
         pc.clickTime = clickTime;
         pc.lastSize = -1;
         pc.lastChange = now;
         pc.start = now;
         pc.lastCheck = 0;
         pc.seenUpdate = false;
-        pc.predictedBytes = (g_overlayState.SourceName == title) ? g_lastEstimateBytes : 0;
+        pc.predictedRaw = (g_overlayState.SourceName == title) ? g_lastRawBytes : 0;
         g_pending.push_back(pc);
     }
 
