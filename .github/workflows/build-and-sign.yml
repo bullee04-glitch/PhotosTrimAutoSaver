@@ -1,0 +1,61 @@
+name: build-and-sign
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+jobs:
+  build_and_sign:
+    # Only run once SignPath is configured (org id variable exists).
+    if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+    runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: build
+        shell: cmd
+        run: |
+          cl /nologo /O1 /GL /Gy /Gw /MT /EHsc /std:c++17 /DUNICODE /D_UNICODE PhotosTrimAutoSaver.cpp /Fe:PhotosTrimAutoSaver.exe /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF
+
+      - name: upload unsigned artifact
+        id: upload-unsigned-artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned
+          if-no-files-found: error
+          path: PhotosTrimAutoSaver.exe
+
+      - name: sign
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: PhotosTrimAutoSaver
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload-unsigned-artifact.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: upload signed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed
+          if-no-files-found: error
+          path: signed/PhotosTrimAutoSaver.exe
+
+      - name: attach signed exe to release
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" signed/PhotosTrimAutoSaver.exe --clobber

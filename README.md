@@ -90,3 +90,8 @@ call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliar
 cl /nologo /O1 /GL /Gy /Gw /MT /EHsc /std:c++17 /DUNICODE /D_UNICODE PhotosTrimAutoSaver.cpp /Fe:PhotosTrimAutoSaver.exe /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF
 ```
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+See [SIGNING.md](SIGNING.md) for team roles and the privacy policy.
