@@ -1,4 +1,4 @@
-﻿# PhotosTrimAutoSaver
+# PhotosTrimAutoSaver
 
 Trim videos in Windows Photos without ever touching the Save As dialog.
 
@@ -56,7 +56,18 @@ Download `PhotosTrimAutoSaver.exe` from the latest release and run it. That's it
 - A small **Done.** window confirms it, then closes itself after a few seconds.
 - At logon it runs silently (`--silent`), so no window appears on every login.
 
-### Windows security warningnnThe exe is not code-signed yet, so Windows may show "The publisher could not be verified"nthe first time you run it (that is the Mark-of-the-Web warning, not a virus alert).nClick **Run**, or unblock it first:nn```powershellnUnblock-File .PhotosTrimAutoSaver.exen```nn(or right-click the file -> Properties -> Unblock). Once it is signed, this warning goes away.nn### Build from source
+### Windows security warning
+
+The exe is not code-signed yet, so Windows may show "The publisher could not be verified"
+the first time you run it (that is the Mark-of-the-Web warning, not a virus alert).
+Click **Run**, or unblock it first:
+
+```powershell
+Unblock-File .\PhotosTrimAutoSaver.exe
+```
+
+(or right-click the file -> Properties -> Unblock). Once it is signed, this warning goes away.
+### Build from source
 
 Visual Studio 2022 Build Tools (MSVC x64) required:
 
