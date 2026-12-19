@@ -2,7 +2,7 @@
 
 Trim videos in Windows Photos fast and easy.
 1. run the exe
-2. use "movies and tv" to trim videos (windows program)
+2. use "movies and tv / photos app" to trim videos (windows program)
 3. trimmed videos automatically save to the source video folder
 4. Ctrl + V anywhere. no manually selecting it
 
