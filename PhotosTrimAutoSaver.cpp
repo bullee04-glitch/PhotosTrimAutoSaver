@@ -1,0 +1,1609 @@
+// PhotosTrimAutoSaver (native C++ version)
+// Watches for Windows Photos' (PickerHost) "Save As" dialog when saving a trimmed video
+// and automatically points it at the source video's folder, then clicks Save.
+// The trim keeps Photos' own suggested file name (e.g. "<video> - Trim.mp4").
+// If a file with that name already exists, the normal overwrite prompt is left to the user.
+// When the rendered file is finished, it is copied to the clipboard (like Ctrl+C in
+// Explorer) so it can be pasted anywhere with Ctrl+V right away.
+// While the trim editor is open, a green overlay shows the estimated size of the
+// trimmed output, updating live as the trim sliders are dragged. The estimate uses
+// the source's video bitrate (Photos preserves it when trimming) times the trimmed
+// duration, so it is typically accurate to within a few percent.
+// Also brings a newly opened Photos trim window to the foreground.
+// Single-threaded Win32, no .NET: a few MB of RAM.
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WINVER
+#define WINVER 0x0A00
+#endif
+#include <windows.h>
+#include <psapi.h>
+#include <shellapi.h>
+#include <UIAutomation.h>
+#include <UIAutomationClient.h>
+#include <UIAutomationCore.h>
+#include <objbase.h>
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "UIAutomationCore.lib")
+
+static void EnableDpiAwareness()
+{
+    // Make overlay positioning match Photos/UI Automation coordinates on scaled displays.
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32)
+    {
+        typedef BOOL (WINAPI *SetProcessDpiAwarenessContextFn)(HANDLE);
+        auto fn = (SetProcessDpiAwarenessContextFn)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+        if (fn)
+        {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ((HANDLE)-4)
+            if (fn((HANDLE)-4)) return;
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = ((HANDLE)-3)
+            if (fn((HANDLE)-3)) return;
+            // DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = ((HANDLE)-2)
+            if (fn((HANDLE)-2)) return;
+        }
+        typedef BOOL (WINAPI *SetProcessDPIAwareFn)(void);
+        auto fnOld = (SetProcessDPIAwareFn)GetProcAddress(user32, "SetProcessDPIAware");
+        if (fnOld) { fnOld(); return; }
+    }
+}
+static HWND g_main = NULL;
+static HWND g_overlay = NULL;
+static HFONT g_overlayFont = NULL;
+static std::wstring g_logPath;
+static std::wstring g_pausePath;
+static bool g_paused = false;
+
+static const UINT_PTR TIMER_TICK = 1;
+
+static ULONGLONG g_lastScanTick = 0;
+static ULONGLONG g_lastPeriodicTick = 0;
+static ULONGLONG g_lastOverlayTick = 0;
+static ULONGLONG g_lastTrimWindowTick = 0;
+static ULONGLONG g_lastWsTrimTick = 0;
+
+static std::map<std::wstring, std::vector<std::wstring>> g_index;
+static std::map<DWORD, std::wstring> g_procNameCache;
+
+static std::set<HWND> g_processedDlgs;
+static std::map<HWND, ULONGLONG> g_firstSeen;
+static std::map<HWND, std::wstring> g_trimSeen;
+
+static std::set<std::wstring> g_videoExts;
+static std::vector<std::wstring> g_roots;
+
+static std::wstring ToLower(const std::wstring& s)
+{
+    std::wstring r = s;
+    std::transform(r.begin(), r.end(), r.begin(), [](wchar_t c) { return (wchar_t)towlower(c); });
+    return r;
+}
+
+static std::wstring TrimWs(const std::wstring& s)
+{
+    size_t a = 0;
+    while (a < s.size() && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n' || s[a] == L'"')) a++;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n' || s[b - 1] == L'"')) b--;
+    return s.substr(a, b - a);
+}
+
+static std::wstring FileNamePart(const std::wstring& path)
+{
+    size_t pos = path.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? path : path.substr(pos + 1);
+}
+
+static std::wstring DirPart(const std::wstring& path)
+{
+    size_t pos = path.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? L"" : path.substr(0, pos);
+}
+
+static std::wstring ExtPart(const std::wstring& path)
+{
+    size_t slash = path.find_last_of(L"\\/");
+    size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos) return L"";
+    if (slash != std::wstring::npos && dot < slash) return L"";
+    return path.substr(dot);
+}
+
+static bool IsVideoFile(const std::wstring& name)
+{
+    if (name.empty()) return false;
+    return g_videoExts.find(ToLower(ExtPart(name))) != g_videoExts.end();
+}
+
+
+static void LogLine(const std::wstring& msg)
+{
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t stamp[64];
+    swprintf_s(stamp, L"%04d-%02d-%02d %02d:%02d:%02d  ",
+        (int)st.wYear, (int)st.wMonth, (int)st.wDay, (int)st.wHour, (int)st.wMinute, (int)st.wSecond);
+    std::wstring line = std::wstring(stamp) + msg + L"\r\n";
+
+    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), -1, NULL, 0, NULL, NULL);
+    if (utf8Len <= 0) return;
+    std::string bytes((size_t)utf8Len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, line.c_str(), -1, &bytes[0], utf8Len, NULL, NULL);
+
+    // Keep the log from growing forever: rotate to log.txt.old past 2 MB.
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(g_logPath.c_str(), GetFileExInfoStandard, &fad))
+    {
+        ULARGE_INTEGER sz;
+        sz.HighPart = fad.nFileSizeHigh;
+        sz.LowPart = fad.nFileSizeLow;
+        if (sz.QuadPart > 2ull * 1024 * 1024)
+        {
+            std::wstring oldLog = g_logPath + L".old";
+            MoveFileExW(g_logPath.c_str(), oldLog.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+
+    HANDLE h = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(h, bytes.c_str(), (DWORD)(bytes.size() - 1), &written, NULL);
+    CloseHandle(h);
+}
+
+static std::wstring FormatFixed(double v, int decimals)
+{
+    wchar_t buf[64];
+    swprintf_s(buf, L"%.*f", decimals, v);
+    std::wstring s = buf;
+    for (size_t i = 0; i < s.size(); i++) if (s[i] == L'.') s[i] = L',';
+    return s;
+}
+
+static std::wstring FormatSizeNB(double bytes)
+{
+    if (bytes >= 1073741824.0) return FormatFixed(bytes / 1073741824.0, 2) + L" GB";
+    if (bytes >= 10485760.0) return FormatFixed(bytes / 1048576.0, 1) + L" MB";
+    if (bytes >= 1048576.0) return FormatFixed(bytes / 1048576.0, 2) + L" MB";
+    if (bytes >= 1024.0) return FormatFixed(bytes / 1024.0, 0) + L" KB";
+    wchar_t buf[32];
+    swprintf_s(buf, L"%lld B", (long long)bytes);
+    return buf;
+}
+
+static std::wstring FormatDurationNB(double sec)
+{
+    long long total = (long long)floor(sec);
+    if (total < 0) total = 0;
+    long long h = total / 3600;
+    long long m = (total % 3600) / 60;
+    long long s = total % 60;
+    wchar_t buf[32];
+    if (h >= 1) swprintf_s(buf, L"%lld:%02lld:%02lld", h, m, s);
+    else swprintf_s(buf, L"%lld:%02lld", m, s);
+    return buf;
+}
+
+static std::wstring GetWindowTitleW2(HWND h)
+{
+    wchar_t buf[512];
+    buf[0] = L'\0';
+    GetWindowTextW(h, buf, 512);
+    return buf;
+}
+
+static std::wstring GetClassNameW2(HWND h)
+{
+    wchar_t buf[128];
+    buf[0] = L'\0';
+    GetClassNameW(h, buf, 128);
+    return buf;
+}
+
+static std::wstring GetExeBaseName(DWORD pid)
+{
+    auto it = g_procNameCache.find(pid);
+    if (it != g_procNameCache.end()) return it->second;
+    std::wstring name;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return name; // don't cache failures - retry next tick
+    wchar_t buf[1024];
+    DWORD len = 1024;
+    if (QueryFullProcessImageNameW(proc, 0, buf, &len))
+        name = FileNamePart(std::wstring(buf, len));
+    CloseHandle(proc);
+    g_procNameCache[pid] = name;
+    return name;
+}
+
+static bool IsPhotosProcess(DWORD pid)
+{
+    return _wcsicmp(GetExeBaseName(pid).c_str(), L"Photos.exe") == 0;
+}
+
+static bool GetFileInfoX(const std::wstring& path, long long& sizeOut, FILETIME& writeOut)
+{
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return false;
+    ULARGE_INTEGER li;
+    li.HighPart = data.nFileSizeHigh;
+    li.LowPart = data.nFileSizeLow;
+    sizeOut = (long long)li.QuadPart;
+    writeOut = data.ftLastWriteTime;
+    return true;
+}
+
+static BOOL CALLBACK EnumCollectProc(HWND h, LPARAM lParam)
+{
+    std::vector<HWND>* list = (std::vector<HWND>*)lParam;
+    if (IsWindowVisible(h)) list->push_back(h);
+    return TRUE;
+}
+
+static std::vector<HWND> CollectVisibleWindows()
+{
+    std::vector<HWND> list;
+    EnumWindows(EnumCollectProc, (LPARAM)&list);
+    return list;
+}
+
+struct ChildCollectCtx { std::vector<HWND> list; };
+static BOOL CALLBACK EnumChildProc(HWND h, LPARAM lParam)
+{
+    ((ChildCollectCtx*)lParam)->list.push_back(h);
+    return TRUE;
+}
+
+static std::vector<HWND> CollectChildren(HWND parent)
+{
+    ChildCollectCtx ctx;
+    EnumChildWindows(parent, EnumChildProc, (LPARAM)&ctx);
+    return ctx.list;
+}
+
+static void InitRootsAndExts()
+{
+    wchar_t profileBuf[1024];
+    profileBuf[0] = L'\0';
+    GetEnvironmentVariableW(L"USERPROFILE", profileBuf, 1024);
+    std::wstring profile = profileBuf;
+
+    g_roots.push_back(L"D:\\Recordings");
+    g_roots.push_back(L"D:\\Media");
+    g_roots.push_back(profile + L"\\Videos");
+    g_roots.push_back(profile + L"\\Pictures");
+    g_roots.push_back(profile + L"\\Downloads");
+    g_roots.push_back(profile + L"\\Desktop");
+    g_roots.push_back(profile + L"\\Documents");
+    g_roots.push_back(profile + L"\\OneDrive\\Videos");
+    g_roots.push_back(profile + L"\\OneDrive\\Pictures");
+    g_roots.push_back(profile + L"\\OneDrive\\Bilder");
+    g_roots.push_back(profile + L"\\OneDrive - OsloMet\\Videoer");
+    g_roots.push_back(profile + L"\\OneDrive - OsloMet\\Videos");
+    g_roots.push_back(profile + L"\\OneDrive - OsloMet\\Bilder");
+
+    const wchar_t* exts[] = { L".mp4", L".mkv", L".mov", L".avi", L".wmv", L".webm", L".m4v", L".flv",
+        L".mpg", L".mpeg", L".ts", L".mts", L".m2ts", L".3gp", L".m2v", L".ogv", L".divx" };
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) g_videoExts.insert(exts[i]);
+}
+
+static void RebuildIndex()
+{
+    g_index.clear();
+    std::vector<std::wstring> stack = g_roots;
+    while (!stack.empty())
+    {
+        std::wstring dir = stack.back();
+        stack.pop_back();
+        std::wstring pattern = dir + L"\\*";
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do
+        {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring full = dir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+                stack.push_back(full);
+            }
+            else if (IsVideoFile(fd.cFileName))
+            {
+                g_index[ToLower(fd.cFileName)].push_back(full);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    g_lastScanTick = GetTickCount64();
+}
+
+static bool LookupIndex(const std::wstring& fileName, std::wstring& outPath)
+{
+    std::wstring key = ToLower(fileName);
+    auto it = g_index.find(key);
+    if (it == g_index.end())
+    {
+        if (GetTickCount64() - g_lastScanTick > 2000)
+        {
+            RebuildIndex();
+            it = g_index.find(key);
+            if (it == g_index.end()) return false;
+        }
+        else return false;
+    }
+    std::wstring best;
+    FILETIME bestTime;
+    bool haveBest = false;
+    for (size_t i = 0; i < it->second.size(); i++)
+    {
+        long long sz;
+        FILETIME wt;
+        if (!GetFileInfoX(it->second[i], sz, wt)) continue;
+        if (!haveBest || CompareFileTime(&wt, &bestTime) > 0)
+        {
+            best = it->second[i];
+            bestTime = wt;
+            haveBest = true;
+        }
+    }
+    if (!haveBest) best = it->second[0];
+    outPath = best;
+    return true;
+}
+
+static bool BringToFront(HWND hwnd)
+{
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    if (GetForegroundWindow() == hwnd) return true;
+
+    HWND fg = GetForegroundWindow();
+    DWORD fgPid = 0, targetPid = 0;
+    DWORD fgThread = GetWindowThreadProcessId(fg, &fgPid);
+    DWORD targetThread = GetWindowThreadProcessId(hwnd, &targetPid);
+    DWORD curThread = GetCurrentThreadId();
+
+    bool att1 = false, att2 = false;
+    if (fgThread != 0 && fgThread != curThread)
+        att1 = AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
+    if (targetThread != 0 && targetThread != curThread && targetThread != fgThread)
+        att2 = AttachThreadInput(curThread, targetThread, TRUE) != FALSE;
+
+    ShowWindow(hwnd, SW_SHOW);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    bool ok = GetForegroundWindow() == hwnd;
+
+    if (att2) AttachThreadInput(curThread, targetThread, FALSE);
+    if (att1) AttachThreadInput(curThread, fgThread, FALSE);
+
+    if (!ok)
+    {
+        keybd_event(VK_MENU, 0, 0, 0);
+        keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+        SetForegroundWindow(hwnd);
+        ok = GetForegroundWindow() == hwnd;
+    }
+    if (!ok)
+    {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SwitchToThisWindow(hwnd, TRUE);
+        ok = GetForegroundWindow() == hwnd;
+    }
+    return ok;
+}
+
+// Put a file on the clipboard exactly like Ctrl+C in Explorer does
+// (CF_HDROP + Preferred DropEffect=Copy), using raw Win32.
+static bool SetFileClipboard(const std::wstring& fullPath)
+{
+    if (fullPath.empty()) return false;
+
+    const int headerSize = 20;
+    int total = headerSize + (int)((fullPath.size() + 2) * sizeof(wchar_t));
+    HGLOBAL hDrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, (SIZE_T)total);
+    if (!hDrop) return false;
+    char* p = (char*)GlobalLock(hDrop);
+    if (!p) { GlobalFree(hDrop); return false; }
+    int* ints = (int*)p;
+    ints[0] = headerSize;
+    ints[1] = 0;
+    ints[2] = 0;
+    ints[3] = 0;
+    ints[4] = 1;
+    memcpy(p + headerSize, fullPath.c_str(), (fullPath.size() + 1) * sizeof(wchar_t));
+    GlobalUnlock(hDrop);
+
+    UINT effectFormat = RegisterClipboardFormatW(L"Preferred DropEffect");
+    HGLOBAL hEffect = NULL;
+    if (effectFormat != 0)
+    {
+        hEffect = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4);
+        if (hEffect)
+        {
+            int* pe = (int*)GlobalLock(hEffect);
+            if (pe) { *pe = 1; GlobalUnlock(hEffect); }
+        }
+    }
+
+    bool opened = false;
+    for (int attempt = 0; attempt < 20; attempt++)
+    {
+        if (OpenClipboard(g_main)) { opened = true; break; }
+        Sleep(100);
+    }
+    if (!opened)
+    {
+        GlobalFree(hDrop);
+        if (hEffect) GlobalFree(hEffect);
+        return false;
+    }
+
+    bool ok = false;
+    EmptyClipboard();
+    if (SetClipboardData(CF_HDROP, hDrop))
+    {
+        ok = true;
+        if (effectFormat != 0 && hEffect)
+        {
+            if (!SetClipboardData(effectFormat, hEffect)) GlobalFree(hEffect);
+        }
+        else if (hEffect) GlobalFree(hEffect);
+    }
+    else
+    {
+        GlobalFree(hDrop);
+        if (hEffect) GlobalFree(hEffect);
+    }
+    CloseClipboard();
+    return ok;
+}
+
+struct SourceInfo
+{
+    double Duration;
+    long long Size;
+    double VideoBitrate;
+    double AudioBitrate;
+    SourceInfo() : Duration(0), Size(0), VideoBitrate(0), AudioBitrate(0) {}
+};
+
+static std::map<std::wstring, SourceInfo> g_sourceCache;
+static std::set<std::wstring> g_probing;
+static CRITICAL_SECTION g_cacheCs;
+static bool g_ffprobeSearched = false;
+static std::wstring g_ffprobePath;
+
+static bool FileExistsW(const std::wstring& p)
+{
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static std::wstring FindFfprobe()
+{
+    // Hold the lock for the whole search: a second caller must never see
+    // "searched" with an empty path. The search itself is a few ms and runs
+    // once (wWinMain pre-resolves before any probe thread can call this).
+    EnterCriticalSection(&g_cacheCs);
+    if (g_ffprobeSearched)
+    {
+        std::wstring p = g_ffprobePath;
+        LeaveCriticalSection(&g_cacheCs);
+        return p;
+    }
+
+    std::wstring found;
+
+    wchar_t pathEnv[32768];
+    DWORD len = GetEnvironmentVariableW(L"PATH", pathEnv, 32768);
+    if (len > 0 && len < 32768)
+    {
+        std::wstring pathStr(pathEnv, len);
+        size_t start = 0;
+        while (start <= pathStr.size())
+        {
+            size_t semi = pathStr.find(L';', start);
+            std::wstring part = pathStr.substr(start, semi == std::wstring::npos ? std::wstring::npos : semi - start);
+            part = TrimWs(part);
+            if (!part.empty())
+            {
+                std::wstring cand = part + L"\\ffprobe.exe";
+                if (FileExistsW(cand)) { found = cand; break; }
+            }
+            if (semi == std::wstring::npos) break;
+            start = semi + 1;
+        }
+    }
+
+    if (found.empty())
+    {
+        wchar_t localBuf[1024];
+        localBuf[0] = L'\0';
+        GetEnvironmentVariableW(L"LOCALAPPDATA", localBuf, 1024);
+        std::wstring pkgBase = std::wstring(localBuf) + L"\\Microsoft\\WinGet\\Packages";
+        WIN32_FIND_DATAW fdPkg;
+        HANDLE hp = FindFirstFileW((pkgBase + L"\\Gyan.FFmpeg*").c_str(), &fdPkg);
+        if (hp != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                if (!(fdPkg.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                std::wstring pkgDir = pkgBase + L"\\" + fdPkg.cFileName;
+                WIN32_FIND_DATAW fdFfmpeg;
+                HANDLE hf = FindFirstFileW((pkgDir + L"\\ffmpeg-*").c_str(), &fdFfmpeg);
+                if (hf != INVALID_HANDLE_VALUE)
+                {
+                    do
+                    {
+                        if (!(fdFfmpeg.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                        std::wstring cand = pkgDir + L"\\" + fdFfmpeg.cFileName + L"\\bin\\ffprobe.exe";
+                        if (FileExistsW(cand))
+                        {
+                            found = cand;
+                            break;
+                        }
+                    } while (FindNextFileW(hf, &fdFfmpeg));
+                    FindClose(hf);
+                }
+                if (!found.empty()) break;
+            } while (FindNextFileW(hp, &fdPkg));
+            FindClose(hp);
+        }
+    }
+
+    if (found.empty()) found = L"ffprobe.exe";
+
+    g_ffprobePath = found;
+    g_ffprobeSearched = true;
+    LeaveCriticalSection(&g_cacheCs);
+    return found;
+}
+
+static SourceInfo ProbeSource(const std::wstring& path)
+{
+    SourceInfo info;
+    FILETIME wt;
+    GetFileInfoX(path, info.Size, wt);
+
+    std::wstring ff = FindFfprobe();
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    sa.lpSecurityDescriptor = NULL;
+    HANDLE hRead = NULL, hWrite = NULL;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return info;
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    si.hStdInput = NULL;
+
+    std::wstring cmd = L"\"" + ff + L"\" -v error -show_entries format=duration -show_entries stream=codec_type,bit_rate -of default=noprint_wrappers=1 \"" + path + L"\"";
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    BOOL created = CreateProcessW(NULL, &cmd[0], NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(hWrite);
+    if (!created) { CloseHandle(hRead); return info; }
+
+    std::string outp;
+    char buf[4096];
+    DWORD readBytes = 0;
+    while (ReadFile(hRead, buf, sizeof(buf), &readBytes, NULL) && readBytes > 0)
+    {
+        outp.append(buf, readBytes);
+        readBytes = 0;
+    }
+    CloseHandle(hRead);
+    if (WaitForSingleObject(pi.hProcess, 5000) != WAIT_OBJECT_0)
+        TerminateProcess(pi.hProcess, 0);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    std::string curType;
+    size_t start = 0;
+    while (start <= outp.size())
+    {
+        size_t nl = outp.find('\n', start);
+        std::string line = outp.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+        if (!line.empty() && line[line.size() - 1] == '\r') line.erase(line.size() - 1);
+        size_t eq = line.find('=');
+        if (eq != std::string::npos)
+        {
+            std::string k = line.substr(0, eq);
+            std::string v = line.substr(eq + 1);
+            if (k == "duration") info.Duration = strtod(v.c_str(), NULL);
+            else if (k == "codec_type") curType = v;
+            else if (k == "bit_rate")
+            {
+                double br = strtod(v.c_str(), NULL);
+                if (curType == "video" && info.VideoBitrate == 0) info.VideoBitrate = br;
+                else if (curType == "audio" && info.AudioBitrate == 0) info.AudioBitrate = br;
+            }
+        }
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+    return info;
+}
+
+struct ProbeThreadArgs
+{
+    std::wstring path;
+};
+
+static DWORD WINAPI ProbeThreadProc(LPVOID param)
+{
+    ProbeThreadArgs* args = (ProbeThreadArgs*)param;
+    SourceInfo probed = ProbeSource(args->path);
+    EnterCriticalSection(&g_cacheCs);
+    g_sourceCache[args->path] = probed;
+    g_probing.erase(args->path);
+    LeaveCriticalSection(&g_cacheCs);
+    delete args;
+    return 0;
+}
+
+enum ProbeState { ProbePending, ProbeReady, ProbeFailed };
+
+// Non-blocking source probe: the first call starts a background thread and
+// returns ProbePending; later ticks read the cached result.
+static ProbeState GetSourceInfo(const std::wstring& path, SourceInfo& out)
+{
+    EnterCriticalSection(&g_cacheCs);
+    auto it = g_sourceCache.find(path);
+    if (it != g_sourceCache.end())
+    {
+        out = it->second;
+        ProbeState st = out.Duration > 0 ? ProbeReady : ProbeFailed;
+        LeaveCriticalSection(&g_cacheCs);
+        return st;
+    }
+    if (g_probing.find(path) != g_probing.end())
+    {
+        LeaveCriticalSection(&g_cacheCs);
+        return ProbePending;
+    }
+    g_probing.insert(path);
+    LeaveCriticalSection(&g_cacheCs);
+
+    ProbeThreadArgs* args = new ProbeThreadArgs();
+    args->path = path;
+    HANDLE th = CreateThread(NULL, 0, ProbeThreadProc, args, 0, NULL);
+    if (th)
+    {
+        CloseHandle(th);
+    }
+    else
+    {
+        // Fallback: don't block UI; mark as failed so we don't retry endlessly.
+        EnterCriticalSection(&g_cacheCs);
+        g_probing.erase(path);
+        g_sourceCache[path] = SourceInfo();
+        LeaveCriticalSection(&g_cacheCs);
+        delete args;
+        return ProbeFailed;
+    }
+    return ProbePending;
+}
+
+static double EstimateBytes(const SourceInfo& info, double trimSec)
+{
+    if (trimSec <= 0) return 0;
+    double bps = 0;
+    if (info.VideoBitrate > 0)
+        bps = info.VideoBitrate + (info.AudioBitrate > 0 ? std::min(info.AudioBitrate, 96500.0) : 0);
+    else if (info.Duration > 0 && info.Size > 0)
+        bps = (double)info.Size * 8.0 / info.Duration;
+    return bps * trimSec / 8.0;
+}
+
+// ---------- UI Automation (trim sliders) ----------
+
+static IUIAutomation* g_uia = NULL;
+static bool g_comInit = false;
+
+static bool EnsureUIA()
+{
+    if (g_uia) return true;
+    if (!g_comInit)
+    {
+        HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) g_comInit = true;
+    }
+    HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation), (void**)&g_uia);
+    return SUCCEEDED(hr) && g_uia != NULL;
+}
+
+static bool ContainsCI(const std::wstring& hay, const std::wstring& needle)
+{
+    if (needle.empty()) return true;
+    return ToLower(hay).find(ToLower(needle)) != std::wstring::npos;
+}
+
+// Cheap: one provider-side search by exact AutomationId ("<token>Slider").
+static IUIAutomationElement* FindSliderFast(IUIAutomationElement* root, const std::wstring& token)
+{
+    if (!root || !g_uia) return NULL;
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_BSTR;
+    v.bstrVal = SysAllocString((token + L"Slider").c_str());
+    IUIAutomationCondition* cond = NULL;
+    HRESULT hr = g_uia->CreatePropertyCondition(UIA_AutomationIdPropertyId, v, &cond);
+    VariantClear(&v);
+    if (SUCCEEDED(hr) && cond)
+    {
+        IUIAutomationElement* el = NULL;
+        hr = root->FindFirst(TreeScope_Descendants, cond, &el);
+        cond->Release();
+        if (SUCCEEDED(hr)) return el;
+    }
+    return NULL;
+}
+
+// Expensive fallback: walk all descendants and fetch AutomationId/Name per element
+// (cross-process). Only used if Photos ever changes its AutomationIds.
+static IUIAutomationElement* FindSliderSlow(IUIAutomationElement* root, const std::wstring& token)
+{
+    if (!root || !g_uia) return NULL;
+    IUIAutomationCondition* trueCond = NULL;
+    if (FAILED(g_uia->CreateTrueCondition(&trueCond)) || !trueCond) return NULL;
+    IUIAutomationElementArray* arr = NULL;
+    HRESULT hr = root->FindAll(TreeScope_Descendants, trueCond, &arr);
+    trueCond->Release();
+    if (FAILED(hr) || !arr) return NULL;
+    int len = 0;
+    arr->get_Length(&len);
+    IUIAutomationElement* found = NULL;
+    for (int i = 0; i < len; i++)
+    {
+        IUIAutomationElement* el = NULL;
+        if (FAILED(arr->GetElement(i, &el)) || !el) continue;
+        BSTR idB = NULL, nameB = NULL;
+        el->get_CurrentAutomationId(&idB);
+        el->get_CurrentName(&nameB);
+        std::wstring id = idB ? idB : L"";
+        std::wstring nm = nameB ? nameB : L"";
+        if (idB) SysFreeString(idB);
+        if (nameB) SysFreeString(nameB);
+        if (ContainsCI(id, token) || ContainsCI(nm, token))
+        {
+            found = el;
+            break;
+        }
+        el->Release();
+    }
+    arr->Release();
+    return found;
+}
+
+static bool ParseDoubleFlex(const std::wstring& tIn, double& outVal)
+{
+    std::wstring t = TrimWs(tIn);
+    if (t.empty()) return false;
+    if (t.find(L'.') == std::wstring::npos)
+    {
+        for (size_t i = 0; i < t.size(); i++) if (t[i] == L',') t[i] = L'.';
+    }
+    wchar_t* end = NULL;
+    outVal = wcstod(t.c_str(), &end);
+    return end != t.c_str();
+}
+
+static bool TryGetFraction(IUIAutomationElement* el, double durationSec, double& fraction, std::wstring& raw)
+{
+    fraction = 0;
+    raw = L"";
+    if (!el) return false;
+
+    // RangeValue pattern first
+    {
+        IUnknown* unk = NULL;
+        HRESULT hr = el->GetCurrentPattern(UIA_RangeValuePatternId, &unk);
+        if (SUCCEEDED(hr) && unk)
+        {
+            IUIAutomationRangeValuePattern* rp = NULL;
+            hr = unk->QueryInterface(IID_IUIAutomationRangeValuePattern, (void**)&rp);
+            unk->Release();
+            if (SUCCEEDED(hr) && rp)
+            {
+                double val = 0, mn = 0, mx = 0;
+                rp->get_CurrentValue(&val);
+                rp->Release();
+                {
+                    VARIANT pv;
+                    VariantInit(&pv);
+                    if (SUCCEEDED(el->GetCurrentPropertyValue(UIA_RangeValueMinimumPropertyId, &pv)) && pv.vt == VT_R8) mn = pv.dblVal;
+                    VariantClear(&pv);
+                    VariantInit(&pv);
+                    if (SUCCEEDED(el->GetCurrentPropertyValue(UIA_RangeValueMaximumPropertyId, &pv)) && pv.vt == VT_R8) mx = pv.dblVal;
+                    VariantClear(&pv);
+                }
+                wchar_t buf[128];
+                swprintf_s(buf, L"range min=%g max=%g val=%g", mn, mx, val);
+                raw = buf;
+                if (mx > mn)
+                {
+                    fraction = (val - mn) / (mx - mn);
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Value pattern fallback
+    std::wstring s;
+    {
+        IUnknown* unk = NULL;
+        HRESULT hr = el->GetCurrentPattern(UIA_ValuePatternId, &unk);
+        if (SUCCEEDED(hr) && unk)
+        {
+            IUIAutomationValuePattern* vp = NULL;
+            hr = unk->QueryInterface(IID_IUIAutomationValuePattern, (void**)&vp);
+            unk->Release();
+            if (SUCCEEDED(hr) && vp)
+            {
+                BSTR b = NULL;
+                if (SUCCEEDED(vp->get_CurrentValue(&b)) && b)
+                {
+                    s = b;
+                    SysFreeString(b);
+                }
+                vp->Release();
+            }
+        }
+    }
+    if (s.empty()) return false;
+
+    raw = L"value [" + TrimWs(s) + L"]";
+    std::wstring t = TrimWs(s);
+    if (!t.empty() && t[t.size() - 1] == L'%')
+    {
+        double pc;
+        if (ParseDoubleFlex(t.substr(0, t.size() - 1), pc))
+        {
+            fraction = pc / 100.0;
+            return true;
+        }
+    }
+    if (t.find(L':') != std::wstring::npos && durationSec > 0)
+    {
+        std::vector<std::wstring> parts;
+        size_t start = 0;
+        while (start <= t.size())
+        {
+            size_t colon = t.find(L':', start);
+            parts.push_back(t.substr(start, colon == std::wstring::npos ? std::wstring::npos : colon - start));
+            if (colon == std::wstring::npos) break;
+            start = colon + 1;
+        }
+        double secs = 0;
+        bool ok = true;
+        for (size_t i = 0; i < parts.size(); i++)
+        {
+            double v;
+            if (!ParseDoubleFlex(parts[i], v)) { ok = false; break; }
+            secs = secs * 60.0 + v;
+        }
+        if (ok && parts.size() >= 2)
+        {
+            fraction = secs / durationSec;
+            return true;
+        }
+    }
+    {
+        double v;
+        if (ParseDoubleFlex(t, v))
+        {
+            if (v >= 0 && v <= 1.0) { fraction = v; return true; }
+            if (durationSec > 0 && v >= 0 && v <= durationSec * 1.02) { fraction = v / durationSec; return true; }
+            if (v >= 0 && v <= 100.0) { fraction = v / 100.0; return true; }
+        }
+    }
+    return false;
+}
+
+// ---------- Overlay ----------
+
+static std::wstring g_overlayText;
+
+static void HideOverlayWindow()
+{
+    if (g_overlay && IsWindowVisible(g_overlay)) ShowWindow(g_overlay, SW_HIDE);
+}
+
+static int GetSystemDpi()
+{
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32)
+    {
+        typedef UINT (WINAPI *GetDpiForSystemFn)(void);
+        auto fn = (GetDpiForSystemFn)GetProcAddress(user32, "GetDpiForSystem");
+        if (fn)
+        {
+            UINT dpi = fn();
+            if (dpi > 0) return (int)dpi;
+        }
+    }
+    HDC dc = GetDC(NULL);
+    int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+    if (dc) ReleaseDC(NULL, dc);
+    return dpi > 0 ? dpi : 96;
+}
+
+static int ScaleDpi(int v, int dpi)
+{
+    return MulDiv(v, dpi > 0 ? dpi : 96, 96);
+}
+
+static void SetOverlayWindow(const std::wstring& text, const RECT& bounds)
+{
+    if (!g_overlay) return;
+    g_overlayText = text;
+
+    SIZE textSize = { 0, 0 };
+    HDC dc = GetDC(g_overlay);
+    if (dc)
+    {
+        HFONT old = g_overlayFont ? (HFONT)SelectObject(dc, g_overlayFont) : NULL;
+        GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &textSize);
+        if (old) SelectObject(dc, old);
+        ReleaseDC(g_overlay, dc);
+    }
+
+    int dpi = GetSystemDpi();
+    int w = textSize.cx + ScaleDpi(28, dpi);
+    int minW = ScaleDpi(220, dpi);
+    if (w < minW) w = minW;
+    int hgt = ScaleDpi(36, dpi);
+    int bw = bounds.right - bounds.left;
+    int bh = bounds.bottom - bounds.top;
+    if (bw <= 0 || bh <= 0) return;
+    int x = bounds.right - w - ScaleDpi(14, dpi);
+    int y = bounds.top + ScaleDpi(56, dpi);
+    if (x < bounds.left + 8) x = bounds.left + 8;
+    if (y + hgt > bounds.bottom - 8) y = bounds.bottom - hgt - 8;
+    SetWindowPos(g_overlay, HWND_TOPMOST, x, y, w, hgt, SWP_NOACTIVATE);
+    if (!IsWindowVisible(g_overlay)) ShowWindow(g_overlay, SW_SHOWNOACTIVATE);
+    InvalidateRect(g_overlay, NULL, TRUE);
+}
+
+struct OverlayState
+{
+    HWND Hwnd;
+    std::wstring SourceName;
+    IUIAutomationElement* Root;
+    IUIAutomationElement* Left;
+    IUIAutomationElement* Right;
+    std::wstring ShownKey;
+    bool Logged;
+    bool DiagLogged;
+    ULONGLONG NextScanAt; // throttle: don't re-walk the UIA tree more often than this
+    OverlayState() : Hwnd(NULL), Root(NULL), Left(NULL), Right(NULL), Logged(false), DiagLogged(false), NextScanAt(0) {}
+};
+
+static OverlayState g_overlayState;
+
+static void ReleaseElement(IUIAutomationElement*& el)
+{
+    if (el) { el->Release(); el = NULL; }
+}
+
+static void HideOverlayState()
+{
+    g_overlayState.Hwnd = NULL;
+    g_overlayState.SourceName.clear();
+    ReleaseElement(g_overlayState.Root);
+    ReleaseElement(g_overlayState.Left);
+    ReleaseElement(g_overlayState.Right);
+    g_overlayState.Logged = false;
+    g_overlayState.DiagLogged = false;
+    g_overlayState.NextScanAt = 0;
+    if (!g_overlayState.ShownKey.empty())
+    {
+        g_overlayState.ShownKey.clear();
+        HideOverlayWindow();
+    }
+}
+
+static void UpdateOverlay(const std::vector<std::pair<HWND, std::wstring>>& trimWindows)
+{
+    if (g_paused || trimWindows.empty())
+    {
+        HideOverlayState();
+        return;
+    }
+    if (!EnsureUIA())
+    {
+        HideOverlayState();
+        return;
+    }
+
+    HWND hwnd = trimWindows[0].first;
+    std::wstring fileName = trimWindows[0].second;
+
+    if (g_overlayState.Hwnd != hwnd || g_overlayState.SourceName != fileName)
+    {
+        bool wasShown = !g_overlayState.ShownKey.empty();
+        g_overlayState.Hwnd = hwnd;
+        g_overlayState.SourceName = fileName;
+        ReleaseElement(g_overlayState.Root);
+        ReleaseElement(g_overlayState.Left);
+        ReleaseElement(g_overlayState.Right);
+        g_overlayState.ShownKey.clear();
+        g_overlayState.Logged = false;
+        g_overlayState.DiagLogged = false;
+        g_overlayState.NextScanAt = 0;
+        if (wasShown) HideOverlayWindow();
+        HRESULT hr = g_uia->ElementFromHandle(hwnd, &g_overlayState.Root);
+        if (FAILED(hr) || !g_overlayState.Root) return;
+    }
+
+    if (!g_overlayState.Root)
+    {
+        HRESULT hr = g_uia->ElementFromHandle(hwnd, &g_overlayState.Root);
+        if (FAILED(hr) || !g_overlayState.Root) { HideOverlayState(); return; }
+    }
+
+    // Slider detection: the exact-AutomationId lookup is cheap and runs every
+    // tick; the slow full-tree fallback only runs every 2 s so a non-trim
+    // window (e.g. the plain viewer) is never hammered cross-process.
+    ULONGLONG nowTick = GetTickCount64();
+    if (!g_overlayState.Left || !g_overlayState.Right)
+    {
+        if (!g_overlayState.Left) g_overlayState.Left = FindSliderFast(g_overlayState.Root, L"LeftTrim");
+        if (!g_overlayState.Right) g_overlayState.Right = FindSliderFast(g_overlayState.Root, L"RightTrim");
+        if ((!g_overlayState.Left || !g_overlayState.Right) && nowTick >= g_overlayState.NextScanAt)
+        {
+            g_overlayState.NextScanAt = nowTick + 2000;
+            if (!g_overlayState.Left) g_overlayState.Left = FindSliderSlow(g_overlayState.Root, L"LeftTrim");
+            if (!g_overlayState.Right) g_overlayState.Right = FindSliderSlow(g_overlayState.Root, L"RightTrim");
+        }
+    }
+    if (!g_overlayState.Left || !g_overlayState.Right)
+    {
+        if (!g_overlayState.DiagLogged)
+        {
+            g_overlayState.DiagLogged = true;
+            LogLine(L"Overlay: no trim sliders found yet for " + fileName);
+        }
+        if (!g_overlayState.ShownKey.empty())
+        {
+            g_overlayState.ShownKey.clear();
+            HideOverlayWindow();
+        }
+        return;
+    }
+
+    std::wstring sourcePath;
+    if (!LookupIndex(fileName, sourcePath))
+    {
+        if (!g_overlayState.ShownKey.empty()) { g_overlayState.ShownKey.clear(); HideOverlayWindow(); }
+        return;
+    }
+
+    SourceInfo info;
+    ProbeState probe = GetSourceInfo(sourcePath, info);
+    if (probe != ProbeReady)
+    {
+        if (probe == ProbeFailed && !g_overlayState.Logged)
+        {
+            g_overlayState.Logged = true;
+            LogLine(L"Overlay: could not probe duration for " + fileName + L" (source: " + sourcePath + L")");
+        }
+        if (!g_overlayState.ShownKey.empty()) { g_overlayState.ShownKey.clear(); HideOverlayWindow(); }
+        return;
+    }
+
+    double leftFrac = 0, rightFrac = 0;
+    std::wstring leftRaw, rightRaw;
+    if (!TryGetFraction(g_overlayState.Left, info.Duration, leftFrac, leftRaw) ||
+        !TryGetFraction(g_overlayState.Right, info.Duration, rightFrac, rightRaw))
+    {
+        if (!g_overlayState.DiagLogged)
+        {
+            g_overlayState.DiagLogged = true;
+            LogLine(L"Overlay: trim sliders found but values unreadable for " + fileName);
+        }
+        ReleaseElement(g_overlayState.Left);
+        ReleaseElement(g_overlayState.Right);
+        if (!g_overlayState.ShownKey.empty()) { g_overlayState.ShownKey.clear(); HideOverlayWindow(); }
+        return;
+    }
+
+    if (!g_overlayState.Logged)
+    {
+        g_overlayState.Logged = true;
+        wchar_t buf[256];
+        swprintf_s(buf, L"Overlay sliders for %s: left=[%s] right=[%s] duration=%.2fs videoBitrate=%.0f audioBitrate=%.0f",
+            fileName.c_str(), leftRaw.c_str(), rightRaw.c_str(), info.Duration, info.VideoBitrate, info.AudioBitrate);
+        LogLine(buf);
+    }
+
+    double lf = leftFrac < 0 ? 0 : (leftFrac > 1 ? 1 : leftFrac);
+    double rf = rightFrac < 0 ? 0 : (rightFrac > 1 ? 1 : rightFrac);
+    if (rf < lf) { double tmp = lf; lf = rf; rf = tmp; }
+
+    double trimSec = (rf - lf) * info.Duration;
+    double estBytes = EstimateBytes(info, trimSec);
+    long pct = lround((rf - lf) * 100.0);
+    wchar_t pctBuf[16];
+    swprintf_s(pctBuf, L"%ld", pct);
+    std::wstring text = L"Trimmet: ca. " + FormatSizeNB(estBytes) + L" | " + FormatDurationNB(trimSec) + L" (" + pctBuf + L"%)";
+
+    RECT bounds;
+    HRESULT hr = g_overlayState.Root->get_CurrentBoundingRectangle(&bounds);
+    if (FAILED(hr) || (bounds.right - bounds.left) <= 0 || (bounds.bottom - bounds.top) <= 0)
+    {
+        // Window minimized/hidden: don't leave a stale overlay floating around.
+        if (!g_overlayState.ShownKey.empty())
+        {
+            g_overlayState.ShownKey.clear();
+            HideOverlayWindow();
+        }
+        return;
+    }
+
+    wchar_t keyBuf[512];
+    swprintf_s(keyBuf, L"%s|%ld,%ld,%ld,%ld", text.c_str(), (long)bounds.left, (long)bounds.top,
+        (long)(bounds.right - bounds.left), (long)(bounds.bottom - bounds.top));
+    std::wstring key = keyBuf;
+    if (g_overlayState.ShownKey != key)
+    {
+        g_overlayState.ShownKey = key;
+        SetOverlayWindow(text, bounds);
+    }
+}
+
+struct PendingCopy
+{
+    std::wstring path;
+    FILETIME clickTime;
+    long long lastSize;
+    ULONGLONG lastChange;
+    ULONGLONG start;
+    ULONGLONG lastCheck;
+    bool seenUpdate;
+    PendingCopy() : lastSize(-1), lastChange(0), start(0), lastCheck(0), seenUpdate(false) {}
+};
+
+static std::vector<PendingCopy> g_pending;
+
+static FILETIME FileTimeAdd(FILETIME ft, long long delta100ns)
+{
+    ULARGE_INTEGER li;
+    li.LowPart = ft.dwLowDateTime;
+    li.HighPart = ft.dwHighDateTime;
+    li.QuadPart += (ULONGLONG)delta100ns;
+    FILETIME outFt;
+    outFt.dwLowDateTime = li.LowPart;
+    outFt.dwHighDateTime = li.HighPart;
+    return outFt;
+}
+
+static void ProcessPendingCopies()
+{
+    ULONGLONG now = GetTickCount64();
+    for (size_t i = 0; i < g_pending.size(); )
+    {
+        PendingCopy& pc = g_pending[i];
+        if (now - pc.lastCheck < 400) { i++; continue; }
+        pc.lastCheck = now;
+
+        bool erase = false;
+        long long size = 0;
+        FILETIME wt;
+        if (!GetFileInfoX(pc.path, size, wt))
+        {
+            pc.lastSize = -1;
+            i++;
+            continue;
+        }
+
+        FILETIME threshold = FileTimeAdd(pc.clickTime, -20000000LL);
+        if (CompareFileTime(&wt, &threshold) >= 0) pc.seenUpdate = true;
+
+        if (size != pc.lastSize)
+        {
+            pc.lastSize = size;
+            pc.lastChange = now;
+        }
+        else if (!pc.seenUpdate)
+        {
+            if (now - pc.start > 30000)
+            {
+                LogLine(L"Not copied (file was not written, overwrite cancelled?): " + pc.path);
+                erase = true;
+            }
+        }
+        else
+        {
+            double stableSec = (double)(now - pc.lastChange) / 1000.0;
+            if (stableSec >= 1.2)
+            {
+                bool exclusive = false;
+                HANDLE hf = CreateFileW(pc.path.c_str(), GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hf != INVALID_HANDLE_VALUE) { exclusive = true; CloseHandle(hf); }
+                if (exclusive || stableSec >= 6.0)
+                {
+                    if (SetFileClipboard(pc.path))
+                    {
+                        LogLine(L"Copied to clipboard (ready to paste): " + pc.path);
+                    }
+                    else
+                    {
+                        LogLine(L"Failed to copy to clipboard: " + pc.path);
+                    }
+                    erase = true;
+                }
+            }
+        }
+
+        if (!erase && now - pc.start >= 180000)
+        {
+            long long sz2;
+            FILETIME wt2;
+            FILETIME th2 = FileTimeAdd(pc.clickTime, -20000000LL);
+            if (GetFileInfoX(pc.path, sz2, wt2) && sz2 > 0 && CompareFileTime(&wt2, &th2) >= 0 && SetFileClipboard(pc.path))
+            {
+                LogLine(L"Copied to clipboard after long render wait: " + pc.path);
+            }
+            else
+            {
+                LogLine(L"Gave up waiting for rendered file to copy: " + pc.path);
+            }
+            erase = true;
+        }
+
+        if (erase) g_pending.erase(g_pending.begin() + (long)i);
+        else i++;
+    }
+}
+
+static void WorkerTick()
+{
+    ULONGLONG now = GetTickCount64();
+
+    if (now - g_lastPeriodicTick > 60000)
+    {
+        g_lastPeriodicTick = now;
+        if (now - g_lastScanTick > 120000) RebuildIndex();
+    }
+
+    // Pause control without any UI: presence of the "paused" file in the log folder.
+    {
+        bool wantPaused = FileExistsW(g_pausePath);
+        if (wantPaused != g_paused)
+        {
+            g_paused = wantPaused;
+            LogLine(g_paused ? L"Paused (paused file present)" : L"Resumed (paused file removed)");
+            if (g_paused) HideOverlayState();
+        }
+    }
+
+    // Keep RAM tiny while idle: release unused working-set pages only when no
+    // Photos window has been seen for a while (never mid-trim).
+    if (now - g_lastTrimWindowTick > 10000 && now - g_lastWsTrimTick > 10000)
+    {
+        g_lastWsTrimTick = now;
+        EmptyWorkingSet(GetCurrentProcess());
+    }
+
+    // Prune stale handles
+    for (auto it = g_trimSeen.begin(); it != g_trimSeen.end(); )
+    {
+        if (!IsWindow(it->first)) it = g_trimSeen.erase(it);
+        else ++it;
+    }
+    for (auto it = g_processedDlgs.begin(); it != g_processedDlgs.end(); )
+    {
+        if (!IsWindow(*it)) it = g_processedDlgs.erase(it);
+        else ++it;
+    }
+    for (auto it = g_firstSeen.begin(); it != g_firstSeen.end(); )
+    {
+        if (!IsWindow(it->first)) it = g_firstSeen.erase(it);
+        else ++it;
+    }
+
+    if (g_paused)
+    {
+        HideOverlayState();
+        ProcessPendingCopies();
+        return;
+    }
+
+    // Collect visible Photos windows showing a video (trim editor or viewer)
+    std::vector<std::pair<HWND, std::wstring>> trimWindows;
+    std::vector<HWND> visible = CollectVisibleWindows();
+    for (size_t i = 0; i < visible.size(); i++)
+    {
+        HWND h = visible[i];
+        if (GetClassNameW2(h) != L"WinUIDesktopWin32WindowClass") continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid == 0 || !IsPhotosProcess(pid)) continue;
+        std::wstring title = GetWindowTitleW2(h);
+        if (!IsVideoFile(title)) continue;
+        trimWindows.push_back(std::make_pair(h, title));
+    }
+    if (!trimWindows.empty()) g_lastTrimWindowTick = now;
+
+    // Bring newly opened trim windows to the front
+    for (size_t i = 0; i < trimWindows.size(); i++)
+    {
+        HWND h = trimWindows[i].first;
+        const std::wstring& t = trimWindows[i].second;
+        auto it = g_trimSeen.find(h);
+        if (it == g_trimSeen.end() || it->second != t)
+        {
+            g_trimSeen[h] = t;
+            bool ok = BringToFront(h);
+            LogLine(L"Brought Photos trim window to front: " + t + (ok ? L" (ok=True)" : L" (ok=False)"));
+        }
+    }
+
+    // Save-As dialog handling
+    for (size_t di = 0; di < visible.size(); di++)
+    {
+        HWND dlg = visible[di];
+        if (GetClassNameW2(dlg) != L"#32770") continue;
+        if (g_processedDlgs.find(dlg) != g_processedDlgs.end()) continue;
+
+        HWND owner = GetWindow(dlg, GW_OWNER);
+        if (!owner) continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(owner, &pid);
+        if (pid == 0 || !IsPhotosProcess(pid)) continue;
+        std::wstring title = GetWindowTitleW2(owner);
+        if (!IsVideoFile(title)) continue;
+
+        std::vector<HWND> children = CollectChildren(dlg);
+        HWND edit = NULL, saveBtn = NULL;
+        for (size_t ci = 0; ci < children.size(); ci++)
+        {
+            HWND ch = children[ci];
+            std::wstring cls = GetClassNameW2(ch);
+            int id = GetDlgCtrlID(ch);
+            if (cls == L"Edit" && id == 1001) edit = ch;
+            else if (cls == L"Button" && id == 1) saveBtn = ch;
+        }
+
+        if (!edit || !saveBtn)
+        {
+            auto fit = g_firstSeen.find(dlg);
+            if (fit == g_firstSeen.end()) g_firstSeen[dlg] = now;
+            else if (now - fit->second > 5000)
+            {
+                g_processedDlgs.insert(dlg);
+                g_firstSeen.erase(fit);
+            }
+            continue;
+        }
+
+        wchar_t buf[1024];
+        buf[0] = L'\0';
+        SendMessageW(edit, WM_GETTEXT, 1024, (LPARAM)buf);
+        std::wstring suggested = TrimWs(buf);
+
+        if (suggested.empty())
+        {
+            auto fit = g_firstSeen.find(dlg);
+            if (fit == g_firstSeen.end()) g_firstSeen[dlg] = now;
+            else if (now - fit->second > 4000)
+            {
+                g_processedDlgs.insert(dlg);
+                g_firstSeen.erase(fit);
+                LogLine(L"Gave up (empty filename field) for: " + title);
+            }
+            continue;
+        }
+
+        std::wstring source;
+        if (!LookupIndex(title, source))
+        {
+            g_processedDlgs.insert(dlg);
+            g_firstSeen.erase(dlg);
+            LogLine(L"Source not found in index, left dialog alone: " + title);
+            continue;
+        }
+
+        std::wstring nameOnly = FileNamePart(suggested);
+        if (nameOnly.empty()) nameOnly = suggested;
+        if (ExtPart(nameOnly).empty()) nameOnly += ExtPart(source);
+        std::wstring sourceDir = DirPart(source);
+        std::wstring fullPath = sourceDir + L"\\" + nameOnly;
+
+        FILETIME clickTime;
+        GetSystemTimeAsFileTime(&clickTime);
+        SendMessageW(edit, WM_SETTEXT, 0, (LPARAM)fullPath.c_str());
+        PostMessageW(dlg, WM_COMMAND, IDOK, (LPARAM)saveBtn);
+
+        g_processedDlgs.insert(dlg);
+        g_firstSeen.erase(dlg);
+        LogLine(L"Save started \"" + nameOnly + L"\" -> " + sourceDir + L"  (source: " + source + L")");
+
+        PendingCopy pc;
+        pc.path = fullPath;
+        pc.clickTime = clickTime;
+        pc.lastSize = -1;
+        pc.lastChange = now;
+        pc.start = now;
+        pc.lastCheck = 0;
+        pc.seenUpdate = false;
+        g_pending.push_back(pc);
+    }
+
+    ProcessPendingCopies();
+
+    // Live overlay size last: UIA calls into Photos can occasionally block for
+    // seconds, and must never delay save-dialog automation or clipboard copies.
+    if (now - g_lastOverlayTick >= 150)
+    {
+        g_lastOverlayTick = now;
+        UpdateOverlay(trimWindows);
+    }
+}
+
+// No tray icon by design (fully background). Control via the "paused" file
+// in the log folder (see WorkerTick) and Task Scheduler / Task Manager to stop.
+
+static LRESULT CALLBACK MainWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_TIMER:
+        if (wp == TIMER_TICK) WorkerTick();
+        break;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        break;
+    default:
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+    return 0;
+}
+
+static LRESULT CALLBACK OverlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            RECT rc;
+            GetClientRect(h, &rc);
+            HBRUSH br = CreateSolidBrush(RGB(0, 150, 0));
+            FillRect(dc, &rc, br);
+            DeleteObject(br);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(255, 255, 255));
+            HFONT oldFont = NULL;
+            if (g_overlayFont) oldFont = (HFONT)SelectObject(dc, g_overlayFont);
+            DrawTextW(dc, g_overlayText.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (oldFont) SelectObject(dc, oldFont);
+            EndPaint(h, &ps);
+        }
+        return 0;
+    default:
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
+{
+    EnableDpiAwareness();
+
+    InitializeCriticalSection(&g_cacheCs);
+
+    HANDLE mutex = CreateMutexW(NULL, TRUE, L"PhotosTrimAutoSaver_SingleInstance_v1");
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        CloseHandle(mutex);
+        return 0;
+    }
+
+    wchar_t localBuf[1024];
+    localBuf[0] = L'\0';
+    GetEnvironmentVariableW(L"LOCALAPPDATA", localBuf, 1024);
+    std::wstring logDir = std::wstring(localBuf) + L"\\PhotosTrimAutoSaver";
+    CreateDirectoryW(logDir.c_str(), NULL);
+    g_logPath = logDir + L"\\log.txt";
+    g_pausePath = logDir + L"\\paused";
+    LogLine(L"Started");
+
+    InitRootsAndExts();
+    FindFfprobe(); // resolve once (thread-safe after this)
+    ULONGLONG t0 = GetTickCount64();
+    RebuildIndex();
+    ULONGLONG scanMs = GetTickCount64() - t0;
+    {
+        wchar_t buf[128];
+        swprintf_s(buf, L"Indexed %d video files in %I64u ms", (int)g_index.size(), scanMs);
+        LogLine(buf);
+    }
+
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = MainWndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"PhotosTrimAutoSaverMain";
+    RegisterClassExW(&wc);
+
+    g_main = CreateWindowExW(0, wc.lpszClassName, L"PhotosTrimAutoSaver", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, hInst, NULL);
+    if (!g_main)
+    {
+        if (mutex) CloseHandle(mutex);
+        return 1;
+    }
+
+    WNDCLASSEXW oc;
+    ZeroMemory(&oc, sizeof(oc));
+    oc.cbSize = sizeof(oc);
+    oc.lpfnWndProc = OverlayWndProc;
+    oc.hInstance = hInst;
+    oc.lpszClassName = L"PhotosTrimAutoSaverOverlay";
+    RegisterClassExW(&oc);
+
+    int dpi = GetSystemDpi();
+    g_overlayFont = CreateFontW(-ScaleDpi(15, dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        oc.lpszClassName, L"", WS_POPUP, 0, 0, ScaleDpi(260, dpi), ScaleDpi(36, dpi), NULL, NULL, hInst, NULL);
+    if (g_overlay) SetLayeredWindowAttributes(g_overlay, 0, 224, LWA_ALPHA);
+
+    g_lastPeriodicTick = GetTickCount64();
+    SetTimer(g_main, TIMER_TICK, 50, NULL);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0))
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    KillTimer(g_main, TIMER_TICK);
+    if (g_overlay) DestroyWindow(g_overlay);
+    if (g_overlayFont) DeleteObject(g_overlayFont);
+    ReleaseElement(g_overlayState.Root);
+    ReleaseElement(g_overlayState.Left);
+    ReleaseElement(g_overlayState.Right);
+    if (g_uia) { g_uia->Release(); g_uia = NULL; }
+    if (g_comInit) CoUninitialize();
+    // Note: g_cacheCs is intentionally not deleted - a background probe thread
+    // may still be finishing at exit, and the process is going away anyway.
+    if (mutex) CloseHandle(mutex);
+    return (int)msg.wParam;
+}
+
+
