@@ -47,7 +47,7 @@ If a file with that name already exists, the normal overwrite confirmation is le
 - Native Win32 background helper (C++), no .NET runtime.
 - Watches for Photos' Save As dialog (`#32770`, owned by Photos) and automates it.
 - Reads the trim sliders through UI Automation (`LeftTrimSlider` / `RightTrimSlider`).
-- Estimates the trimmed size from the source bitrate, probed with `ffprobe` in a background thread.
+- Estimates the trimmed size from the source's real packet sizes: `ffprobe` builds a per-bucket bitrate profile in a background thread, so the estimate for any trim range is the exact source bytes of that range (VBR-safe, real audio bitrate) instead of an average-bitrate guess.
 - Single-instance mutex; a logon task restarts it automatically if it crashes.
 
 ## What it does

@@ -496,7 +496,12 @@ struct SourceInfo
     long long Size;
     double VideoBitrate;
     double AudioBitrate;
-    SourceInfo() : Duration(0), Size(0), VideoBitrate(0), AudioBitrate(0) {}
+    double BucketSec;
+    std::vector<float> VideoBps; // per time bucket, bits per second
+    std::vector<float> AudioBps;
+    double ProfileBytes;
+    SourceInfo() : Duration(0), Size(0), VideoBitrate(0), AudioBitrate(0), BucketSec(0.5), ProfileBytes(0) {}
+    bool HasProfile() const { return !VideoBps.empty(); }
 };
 
 static std::map<std::wstring, SourceInfo> g_sourceCache;
@@ -591,19 +596,16 @@ static std::wstring FindFfprobe()
     return found;
 }
 
-static SourceInfo ProbeSource(const std::wstring& path)
+// Run ffprobe with the given argument tail and capture stdout+stderr.
+static bool RunFfprobeCapture(const std::wstring& ffprobeArgs, std::string& outp, DWORD timeoutMs)
 {
-    SourceInfo info;
-    FILETIME wt;
-    GetFileInfoX(path, info.Size, wt);
-
     std::wstring ff = FindFfprobe();
     SECURITY_ATTRIBUTES sa;
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
     sa.lpSecurityDescriptor = NULL;
     HANDLE hRead = NULL, hWrite = NULL;
-    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return info;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return false;
 
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
@@ -613,14 +615,13 @@ static SourceInfo ProbeSource(const std::wstring& path)
     si.hStdError = hWrite;
     si.hStdInput = NULL;
 
-    std::wstring cmd = L"\"" + ff + L"\" -v error -show_entries format=duration -show_entries stream=codec_type,bit_rate -of default=noprint_wrappers=1 \"" + path + L"\"";
+    std::wstring cmd = L"\"" + ff + L"\" " + ffprobeArgs;
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
     BOOL created = CreateProcessW(NULL, &cmd[0], NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
     CloseHandle(hWrite);
-    if (!created) { CloseHandle(hRead); return info; }
+    if (!created) { CloseHandle(hRead); return false; }
 
-    std::string outp;
     char buf[4096];
     DWORD readBytes = 0;
     while (ReadFile(hRead, buf, sizeof(buf), &readBytes, NULL) && readBytes > 0)
@@ -629,10 +630,22 @@ static SourceInfo ProbeSource(const std::wstring& path)
         readBytes = 0;
     }
     CloseHandle(hRead);
-    if (WaitForSingleObject(pi.hProcess, 5000) != WAIT_OBJECT_0)
+    if (WaitForSingleObject(pi.hProcess, timeoutMs) != WAIT_OBJECT_0)
         TerminateProcess(pi.hProcess, 0);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    return true;
+}
+
+static SourceInfo ProbeSource(const std::wstring& path)
+{
+    SourceInfo info;
+    FILETIME wt;
+    GetFileInfoX(path, info.Size, wt);
+
+    std::string outp;
+    if (!RunFfprobeCapture(L"-v error -show_entries format=duration -show_entries stream=codec_type,bit_rate -of default=noprint_wrappers=1 \"" + path + L"\"", outp, 5000))
+        return info;
 
     std::string curType;
     size_t start = 0;
@@ -661,6 +674,91 @@ static SourceInfo ProbeSource(const std::wstring& path)
     return info;
 }
 
+// Read the real per-packet sizes once and turn them into a per-bucket bitrate
+// profile, so the estimate for any trim range is the exact source bytes of
+// that range instead of an average bitrate guess (handles VBR recordings and
+// uses the real audio bitrate).
+static bool LoadPacketProfile(const std::wstring& path, SourceInfo& info)
+{
+    if (info.Duration <= 0) return false;
+    std::string outp;
+    if (!RunFfprobeCapture(L"-v error -show_entries stream=index,codec_type -show_entries packet=stream_index,pts_time,size -of csv=p=0 \"" + path + L"\"", outp, 120000))
+        return false;
+    if (outp.empty()) return false;
+
+    int n = (int)ceil(info.Duration / info.BucketSec);
+    if (n <= 0 || n > 200000) return false;
+    std::vector<double> vBytes((size_t)n, 0.0), aBytes((size_t)n, 0.0);
+
+    std::map<int, int> streamKind; // stream index -> 0 video, 1 audio, 2 other
+    // ffprobe prints the stream section after the packets in csv mode, so map
+    // the streams in a first pass before summing packet sizes.
+    for (int pass = 0; pass < 2; pass++)
+    {
+        size_t start = 0;
+        while (start <= outp.size())
+        {
+            size_t nl = outp.find('\n', start);
+            std::string line = outp.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+            if (!line.empty() && line[line.size() - 1] == '\r') line.erase(line.size() - 1);
+            size_t c1 = line.find(',');
+            if (c1 != std::string::npos)
+            {
+                size_t c2 = line.find(',', c1 + 1);
+                if (c2 == std::string::npos)
+                {
+                    // stream section: index,codec_type
+                    if (pass == 0)
+                    {
+                        int idx = atoi(line.substr(0, c1).c_str());
+                        std::string type = line.substr(c1 + 1);
+                        streamKind[idx] = (type == "video") ? 0 : (type == "audio") ? 1 : 2;
+                    }
+                }
+                else if (pass == 1)
+                {
+                    // packet: stream_index,pts_time,size
+                    int idx = atoi(line.substr(0, c1).c_str());
+                    std::string ptsStr = line.substr(c1 + 1, c2 - c1 - 1);
+                    long long sz = atoll(line.substr(c2 + 1).c_str());
+                    if (ptsStr != "N/A")
+                    {
+                        double pts = atof(ptsStr.c_str());
+                        int b = (int)(pts / info.BucketSec);
+                        if (b >= 0 && b < n)
+                        {
+                            auto k = streamKind.find(idx);
+                            int kind = k == streamKind.end() ? 2 : k->second;
+                            if (kind == 0) vBytes[(size_t)b] += (double)sz;
+                            else if (kind == 1) aBytes[(size_t)b] += (double)sz;
+                        }
+                    }
+                }
+            }
+            if (nl == std::string::npos) break;
+            start = nl + 1;
+        }
+    }
+
+    bool any = false;
+    double totalBytes = 0;
+    info.VideoBps.assign((size_t)n, 0.0f);
+    info.AudioBps.assign((size_t)n, 0.0f);
+    for (int i = 0; i < n; i++)
+    {
+        double bucketLen = info.BucketSec;
+        double remaining = info.Duration - i * info.BucketSec;
+        if (remaining < bucketLen) bucketLen = remaining;
+        if (bucketLen < 0.01) bucketLen = 0.01;
+        info.VideoBps[(size_t)i] = (float)(vBytes[(size_t)i] * 8.0 / bucketLen);
+        info.AudioBps[(size_t)i] = (float)(aBytes[(size_t)i] * 8.0 / bucketLen);
+        if (vBytes[(size_t)i] > 0) any = true;
+        totalBytes += vBytes[(size_t)i] + aBytes[(size_t)i];
+    }
+    info.ProfileBytes = totalBytes;
+    return any;
+}
+
 struct ProbeThreadArgs
 {
     std::wstring path;
@@ -669,9 +767,27 @@ struct ProbeThreadArgs
 static DWORD WINAPI ProbeThreadProc(LPVOID param)
 {
     ProbeThreadArgs* args = (ProbeThreadArgs*)param;
-    SourceInfo probed = ProbeSource(args->path);
+    // Quick probe first (duration/average bitrates) so the overlay can show a
+    // coarse estimate immediately, then load the exact packet profile.
+    SourceInfo quick = ProbeSource(args->path);
     EnterCriticalSection(&g_cacheCs);
-    g_sourceCache[args->path] = probed;
+    g_sourceCache[args->path] = quick;
+    LeaveCriticalSection(&g_cacheCs);
+
+    SourceInfo full = quick;
+    if (LoadPacketProfile(args->path, full))
+    {
+        EnterCriticalSection(&g_cacheCs);
+        g_sourceCache[args->path] = full;
+        LeaveCriticalSection(&g_cacheCs);
+        wchar_t buf[256];
+        swprintf_s(buf, L"Packet profile for %s: %d buckets, %.2f MB packets / %.2f MB source",
+            FileNamePart(args->path).c_str(), (int)full.VideoBps.size(),
+            full.ProfileBytes / 1048576.0, (double)full.Size / 1048576.0);
+        LogLine(buf);
+    }
+
+    EnterCriticalSection(&g_cacheCs);
     g_probing.erase(args->path);
     LeaveCriticalSection(&g_cacheCs);
     delete args;
@@ -721,9 +837,38 @@ static ProbeState GetSourceInfo(const std::wstring& path, SourceInfo& out)
     return ProbePending;
 }
 
-static double EstimateBytes(const SourceInfo& info, double trimSec)
+static double BytesInRange(const SourceInfo& info, double t0, double t1)
 {
+    if (t0 < 0) t0 = 0;
+    if (t1 > info.Duration) t1 = info.Duration;
+    if (t1 <= t0 || !info.HasProfile() || info.BucketSec <= 0) return -1;
+    double total = 0;
+    int n = (int)info.VideoBps.size();
+    int b0 = (int)floor(t0 / info.BucketSec);
+    int b1 = (int)floor(t1 / info.BucketSec);
+    if (b0 < 0) b0 = 0;
+    if (b1 >= n) b1 = n - 1;
+    for (int b = b0; b <= b1; b++)
+    {
+        double bs = b * info.BucketSec;
+        double be = std::min(bs + info.BucketSec, info.Duration);
+        double from = std::max(t0, bs);
+        double to = std::min(t1, be);
+        if (to <= from) continue;
+        double rate = (double)info.VideoBps[(size_t)b];
+        if (b < (int)info.AudioBps.size()) rate += (double)info.AudioBps[(size_t)b];
+        total += rate * (to - from) / 8.0;
+    }
+    return total;
+}
+
+static double EstimateBytes(const SourceInfo& info, double startSec, double endSec)
+{
+    double trimSec = endSec - startSec;
     if (trimSec <= 0) return 0;
+    double exact = BytesInRange(info, startSec, endSec);
+    if (exact >= 0) return exact;
+    // Fallback when no packet profile is available yet: average bitrate.
     double bps = 0;
     if (info.VideoBitrate > 0)
         bps = info.VideoBitrate + (info.AudioBitrate > 0 ? std::min(info.AudioBitrate, 96500.0) : 0);
@@ -1149,9 +1294,10 @@ static void UpdateOverlay(const std::vector<std::pair<HWND, std::wstring>>& trim
     if (!g_overlayState.Logged)
     {
         g_overlayState.Logged = true;
-        wchar_t buf[256];
-        swprintf_s(buf, L"Overlay sliders for %s: left=[%s] right=[%s] duration=%.2fs videoBitrate=%.0f audioBitrate=%.0f",
-            fileName.c_str(), leftRaw.c_str(), rightRaw.c_str(), info.Duration, info.VideoBitrate, info.AudioBitrate);
+        wchar_t buf[320];
+        swprintf_s(buf, L"Overlay sliders for %s: left=[%s] right=[%s] duration=%.2fs videoBitrate=%.0f audioBitrate=%.0f profile=%s(%d buckets)",
+            fileName.c_str(), leftRaw.c_str(), rightRaw.c_str(), info.Duration, info.VideoBitrate, info.AudioBitrate,
+            info.HasProfile() ? L"packet" : L"average", (int)info.VideoBps.size());
         LogLine(buf);
     }
 
@@ -1160,7 +1306,7 @@ static void UpdateOverlay(const std::vector<std::pair<HWND, std::wstring>>& trim
     if (rf < lf) { double tmp = lf; lf = rf; rf = tmp; }
 
     double trimSec = (rf - lf) * info.Duration;
-    double estBytes = EstimateBytes(info, trimSec);
+    double estBytes = EstimateBytes(info, lf * info.Duration, rf * info.Duration);
     long pct = lround((rf - lf) * 100.0);
     wchar_t pctBuf[16];
     swprintf_s(pctBuf, L"%ld", pct);
