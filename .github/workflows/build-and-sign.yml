@@ -25,7 +25,7 @@ jobs:
       - name: build
         shell: cmd
         run: |
-          cl /nologo /O1 /GL /Gy /Gw /MT /EHsc /std:c++17 /DUNICODE /D_UNICODE PhotosTrimAutoSaver.cpp /Fe:PhotosTrimAutoSaver.exe /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF
+          cl /nologo /O1 /GL /Gy /Gw /MT /EHsc /std:c++17 /W4 /DUNICODE /D_UNICODE PhotosTrimAutoSaver.cpp /Fe:PhotosTrimAutoSaver.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /OPT:REF /OPT:ICF
 
       - name: upload unsigned artifact
         id: upload-unsigned-artifact

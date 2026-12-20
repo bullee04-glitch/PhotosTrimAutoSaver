@@ -16,10 +16,11 @@ drag, Save as copy, paste.
 ## Resources
 
 - **RAM:** ~3 MB private memory, ~1 MB working set when idle.
-- **Disk:** a single ~240 KB exe - static CRT, no dependencies, no .NET runtime.
+- **Disk:** a single ~270 KB exe - static CRT, no dependencies, no .NET runtime.
 - **CPU:** ~0% when idle; overlay work is throttled so an open viewer window costs only ~30 ms CPU per 10 seconds.
-- **Log:** rotates at 2 MB (`log.txt` â†’ `log.txt.old`).
+- **Log:** rotates at 2 MB (`log.txt` → `log.txt.old`).
 - **Display:** DPI-aware (per-monitor), safe across multi-monitor setups.
+- **Language:** user-facing text follows the Windows display language (English and Norwegian included, English fallback for others). Numbers use your regional decimal separator.
 - **Platform:** Windows 10/11 with the Microsoft Photos app. Optional: `ffprobe` (on PATH or from the WinGet ffmpeg package) for the most accurate size estimate.
 
 ## Usage
@@ -28,7 +29,7 @@ Just trim. Nothing to configure:
 
 1. Open a video in Photos or Media Player and click **Trim**.
 2. The Photos window comes to the front by itself.
-3. Drag the trim handles - the green overlay updates the estimated size live, e.g. `Trimmed: approx. 10,8 MB | 0:12 (30%)`.
+3. Drag the trim handles - the green overlay updates the estimated size live, e.g. `Trimmed: approx. 37.9–40.3 MB | 0:35 (100%)`. While the first estimate is being calculated it shows `Trimmed: calculating …`.
 4. Click **Save as copy**. The Save As dialog is filled with the source video's folder and Photos' suggested name, and saved for you.
 5. When rendering finishes, the file is copied to the clipboard - press Ctrl+V wherever you want it.
 
@@ -82,14 +83,17 @@ Unblock-File .\PhotosTrimAutoSaver.exe
 ```
 
 (or right-click the file -> Properties -> Unblock). Once it is signed, this warning goes away.
+
 ### Build from source
 
 Visual Studio 2022 Build Tools (MSVC x64) required:
 
 ```bat
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-cl /nologo /O1 /GL /Gy /Gw /MT /EHsc /std:c++17 /DUNICODE /D_UNICODE PhotosTrimAutoSaver.cpp /Fe:PhotosTrimAutoSaver.exe /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF
+cl /nologo /O1 /GL /Gy /Gw /MT /EHsc /std:c++17 /W4 /DUNICODE /D_UNICODE PhotosTrimAutoSaver.cpp /Fe:PhotosTrimAutoSaver.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /OPT:REF /OPT:ICF
 ```
+
+`/MANIFEST:EMBED` embeds the Common Controls v6 manifest (themed controls and marquee progress bar).
 
 ## Code signing policy
 
