@@ -1,15 +1,21 @@
 # Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+PhotosTrimAutoSaver releases are currently **not code-signed**. Windows may show
+"The publisher could not be verified" the first time you run the exe; click **Run**,
+or unblock the file first:
 
-This project is signed through SignPath.io using the SignPath Foundation open source certificate.
-The signed artifact is built from this repository by the GitHub Actions workflow in
-`.github/workflows/build-and-sign.yml` and submitted for signing with origin verification.
+```powershell
+Unblock-File .\PhotosTrimAutoSaver.exe
+```
+
+The repository contains a signing workflow (`.github/workflows/build-and-sign.yml`)
+that can submit builds to [SignPath.io](https://about.signpath.io/) once a signing
+account is configured. It stays inactive until then, and releases are built from
+source with the command documented in the README.
 
 ## Team roles
 
-- Committers and reviewers: [bullee04-glitch](https://github.com/bullee04-glitch)
-- Approvers: [bullee04-glitch](https://github.com/bullee04-glitch)
+- Maintainer and approver: [bullee04-glitch](https://github.com/bullee04-glitch)
 
 ## Privacy policy
 

@@ -82,7 +82,7 @@ Click **Run**, or unblock it first:
 Unblock-File .\PhotosTrimAutoSaver.exe
 ```
 
-(or right-click the file -> Properties -> Unblock). Once it is signed, this warning goes away.
+(or right-click the file -> Properties -> Unblock). A signed release would not show this warning.
 
 ### Build from source
 
@@ -97,6 +97,4 @@ cl /nologo /O1 /GL /Gy /Gw /MT /EHsc /std:c++17 /W4 /DUNICODE /D_UNICODE PhotosT
 
 ## Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-See [SIGNING.md](SIGNING.md) for team roles and the privacy policy.
+Releases are currently **not code-signed**. See [SIGNING.md](SIGNING.md) for the signing status, team roles, and the privacy policy.
